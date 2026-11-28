@@ -1794,7 +1794,8 @@ class AntiExtractionR90Tests(unittest.TestCase):
         self.assertIn('@"item.json", @"state.json", AMCloudPluginsRevocationName', PLUGINS)
 
     def test_hooks_serve_decrypted_copies(self):
-        for hook in ["return serving;", "AMCloudPluginsServingURLForCloudURL(cloud) ?: cloud"]:
+        for hook in ["AMCloudPluginsMergeServingResourceURLs(bundled, cloud)",
+                     "AMCloudPluginsServingURLForCloudURL(cloud) ?: bundled"]:
             self.assertIn(hook, PLUGINS)
         self.assertIn("AMCloudPluginsServe", PLUGINS)
 

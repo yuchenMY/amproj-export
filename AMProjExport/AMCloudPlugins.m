@@ -9,12 +9,14 @@
 // libcommonCrypto.dylib（iOS 12+）。手动声明，链接时解析。
 extern CCCryptorStatus
 CCCryptorGCMOneshotEncrypt(uint32_t alg, const void *key, size_t keyLength,
-    const void *iv, size_t ivLength, const void *dataIn, size_t dataInLength,
-    void *dataOut, void *tag, size_t *tagLength);
+    const void *iv, size_t ivLength, const void *aData, size_t aDataLength,
+    const void *dataIn, size_t dataInLength, void *dataOut,
+    void *tag, size_t tagLength);
 extern CCCryptorStatus
 CCCryptorGCMOneshotDecrypt(uint32_t alg, const void *key, size_t keyLength,
-    const void *iv, size_t ivLength, const void *dataIn, size_t dataInLength,
-    void *dataOut, const void *tag, size_t tagLength, size_t *dataOutMoved);
+    const void *iv, size_t ivLength, const void *aData, size_t aDataLength,
+    const void *dataIn, size_t dataInLength, void *dataOut,
+    const void *tag, size_t tagLength);
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -792,7 +794,7 @@ static NSData *AMCloudPluginsContentKey(void) {
 }
 
 static BOOL AMCloudPluginsContentDataIsEncrypted(NSData *data) {
-    if (data.length <= 5 + 12 + 16) return NO;
+    if (data.length < 5) return NO;
     return [[data subdataWithRange:NSMakeRange(0, 5)]
         isEqualToData:[NSData dataWithBytes:"AMPE1" length:5]];
 }
@@ -807,12 +809,12 @@ static NSData *AMCloudPluginsEncryptContentData(NSData *plain, NSError **error) 
     }
     NSMutableData *cipher = [NSMutableData dataWithLength:plain.length];
     NSMutableData *tag = [NSMutableData dataWithLength:16];
-    size_t tagLength = 16;
     CCCryptorStatus status = CCCryptorGCMOneshotEncrypt(
         kCCAlgorithmAES, key.bytes, key.length, nonce.bytes, nonce.length,
+        NULL, 0,
         plain.bytes, plain.length, cipher.mutableBytes,
-        tag.mutableBytes, &tagLength);
-    if (status != kCCSuccess || tagLength != 16) {
+        tag.mutableBytes, tag.length);
+    if (status != kCCSuccess) {
         if (error) *error = AMCloudPluginsValidationError(
             @"Plugin content encryption failed");
         return nil;
@@ -827,6 +829,11 @@ static NSData *AMCloudPluginsEncryptContentData(NSData *plain, NSError **error) 
 
 static NSData *AMCloudPluginsDecryptContentData(NSData *stored, NSError **error) {
     if (!AMCloudPluginsContentDataIsEncrypted(stored)) return nil;
+    if (stored.length <= 5 + 12 + 16) {
+        if (error) *error = AMCloudPluginsValidationError(
+            @"Plugin encrypted content is truncated");
+        return nil;
+    }
     NSData *key = AMCloudPluginsContentKey();
     if (!key) return nil;
     NSData *nonce = [stored subdataWithRange:NSMakeRange(5, 12)];
@@ -834,12 +841,12 @@ static NSData *AMCloudPluginsDecryptContentData(NSData *stored, NSError **error)
     NSData *cipher = [stored subdataWithRange:NSMakeRange(17, cipherLength)];
     NSData *tag = [stored subdataWithRange:NSMakeRange(stored.length - 16, 16)];
     NSMutableData *plain = [NSMutableData dataWithLength:cipherLength];
-    size_t moved = 0;
     CCCryptorStatus status = CCCryptorGCMOneshotDecrypt(
         kCCAlgorithmAES, key.bytes, key.length, nonce.bytes, nonce.length,
+        NULL, 0,
         cipher.bytes, cipher.length, plain.mutableBytes,
-        tag.bytes, tag.length, &moved);
-    if (status != kCCSuccess || moved != cipherLength) {
+        tag.bytes, tag.length);
+    if (status != kCCSuccess) {
         if (error) *error = AMCloudPluginsValidationError(
             @"Plugin content decryption failed");
         return nil;
@@ -876,11 +883,15 @@ static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
         URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
     serveRoot = [serveRoot URLByAppendingPathComponent:@"AMCloudPluginsServe"
                                            isDirectory:YES];
-    // 确定性命名（云路径的 SHA256 前缀）：同一文件多次查找复用同一副本。
+    // 同一路径更新内容后必须使用新副本，避免复用旧版本效果。
     NSData *pathData = [cloudURL.path dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(pathData.bytes, (CC_LONG)pathData.length, digest);
     NSMutableString *key = [NSMutableString stringWithCapacity:32];
+    for (NSUInteger index = 0; index < 8; index++) {
+        [key appendFormat:@"%02x", digest[index]];
+    }
+    CC_SHA256(raw.bytes, (CC_LONG)raw.length, digest);
     for (NSUInteger index = 0; index < 8; index++) {
         [key appendFormat:@"%02x", digest[index]];
     }
@@ -890,6 +901,10 @@ static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
     NSNumber *exists = nil;
     if (![destination getResourceValue:&exists forKey:NSURLIsRegularFileKey
                                  error:nil] || !exists.boolValue) {
+        if (![NSFileManager.defaultManager createDirectoryAtURL:
+                destination.URLByDeletingLastPathComponent
+                withIntermediateDirectories:YES
+                attributes:@{NSFilePosixPermissions: @0700} error:nil]) return nil;
         if (![plain writeToURL:destination options:NSDataWritingAtomic error:nil]) return nil;
         [NSFileManager.defaultManager setAttributes:
             @{NSFilePosixPermissions: @0600} ofItemAtPath:destination.path error:nil];
@@ -2324,6 +2339,17 @@ static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs(NSArray<NSURL *> *bundl
     return merged;
 }
 
+static NSArray<NSURL *> *AMCloudPluginsMergeServingResourceURLs(
+    NSArray<NSURL *> *bundled, NSArray<NSURL *> *cloud) {
+    NSMutableArray<NSURL *> *serving = [NSMutableArray arrayWithCapacity:cloud.count];
+    for (NSURL *URL in cloud) {
+        NSURL *served = AMCloudPluginsServingURLForCloudURL(URL);
+        if (served) [serving addObject:served];
+    }
+    // 解密失败的云覆盖不参与合并，保留随包附带的可用效果。
+    return AMCloudPluginsMergeResourceURLs(bundled, serving);
+}
+
 static BOOL AMCloudPluginsResourceNameIsSafe(NSString *name) {
     if (![name isKindOfClass:NSString.class] || !name.length ||
         [name hasPrefix:@"/"] || [name hasPrefix:@"\\"]) return NO;
@@ -2379,13 +2405,7 @@ static NSArray<NSURL *> *AMCloudBundleURLsHook(id self, SEL selector,
             !AMCloudPluginsRelativeDirectory(subdirectory)) return bundled ?: @[];
         NSArray<NSURL *> *cloud = AMCloudPluginsFiles(
             AMCloudPluginsActiveDirectoryURL(subdirectory), extension);
-        NSArray<NSURL *> *merged = AMCloudPluginsMergeResourceURLs(bundled, cloud);
-        NSMutableArray<NSURL *> *serving = [NSMutableArray arrayWithCapacity:merged.count];
-        for (NSURL *URL in merged) {
-            NSURL *served = AMCloudPluginsServingURLForCloudURL(URL);
-            [serving addObject:served ?: URL];
-        }
-        return serving;
+        return AMCloudPluginsMergeServingResourceURLs(bundled, cloud);
     } @finally {
         AMCloudPluginsLeaveBundleHook();
     }
@@ -2404,7 +2424,7 @@ static NSURL *AMCloudBundleURLHook(id self, SEL selector, NSString *name,
             if (AMCloudPluginsRelativeDirectory(subdirectory)) {
                 NSURL *cloud = AMCloudPluginsResourceURL(name, extension, subdirectory);
                 if (AMCloudPluginsShouldUseCloudResource(cloud, bundled)) {
-                    return AMCloudPluginsServingURLForCloudURL(cloud) ?: cloud;
+                    return AMCloudPluginsServingURLForCloudURL(cloud) ?: bundled;
                 }
             }
         }
@@ -2430,14 +2450,13 @@ static NSArray<NSString *> *AMCloudBundlePathsHook(id self, SEL selector,
         for (NSString *path in bundledPaths ?: @[]) {
             if (path.length) [bundledURLs addObject:[NSURL fileURLWithPath:path]];
         }
-        NSArray<NSURL *> *merged = AMCloudPluginsMergeResourceURLs(
+        NSArray<NSURL *> *merged = AMCloudPluginsMergeServingResourceURLs(
             bundledURLs, AMCloudPluginsFiles(AMCloudPluginsActiveDirectoryURL(subdirectory),
                                              extension));
         NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:merged.count];
         for (NSURL *URL in merged) {
             if (!URL.path.length) continue;
-            NSURL *served = AMCloudPluginsServingURLForCloudURL(URL) ?: URL;
-            [paths addObject:served.path];
+            [paths addObject:URL.path];
         }
         return paths;
     } @finally {
@@ -2459,8 +2478,8 @@ static NSString *AMCloudBundlePathHook(id self, SEL selector, NSString *name,
                 NSURL *cloud = AMCloudPluginsResourceURL(name, extension, subdirectory);
                 NSURL *bundledURL = bundled.length ? [NSURL fileURLWithPath:bundled] : nil;
                 if (AMCloudPluginsShouldUseCloudResource(cloud, bundledURL)) {
-                    NSURL *served = AMCloudPluginsServingURLForCloudURL(cloud) ?: cloud;
-                    return served.path;
+                    NSURL *served = AMCloudPluginsServingURLForCloudURL(cloud);
+                    return served.path ?: bundled;
                 }
             }
         }
