@@ -4,6 +4,7 @@
 
 SDK  = $(shell xcrun --sdk iphoneos --show-sdk-path)
 CC   = $(shell xcrun --sdk iphoneos -f clang)
+SWIFT_LIBDIR = $(dir $(shell xcrun -f swiftc))../lib/swift/iphoneos
 LEGACY_862 ?= 0
 DIAGNOSTIC_BUILD_ID ?= $(shell git rev-parse --short=12 HEAD)-beta
 RELEASE_CODE ?= 185
@@ -15,7 +16,7 @@ CFLAGS = -arch arm64 -dynamiclib -isysroot $(SDK) \
          -DAMPROJ_CLIENT_RELEASE_DATE='"$(CLIENT_RELEASE_DATE)"'
 LOADER_CFLAGS = -arch arm64 -dynamiclib -isysroot $(SDK) \
                 -miphoneos-version-min=14.0 -O2
-LDLIBS = -L$(SDK)/usr/lib/swift -Wl,-rpath,/usr/lib/swift \
+LDLIBS = -L$(SDK)/usr/lib/swift -L$(SWIFT_LIBDIR) -Wl,-rpath,/usr/lib/swift \
          -framework Foundation -framework UIKit -framework QuartzCore \
          -framework CoreGraphics -framework Photos -framework AVFoundation -framework CoreMedia \
          -framework UniformTypeIdentifiers -framework SafariServices -lz

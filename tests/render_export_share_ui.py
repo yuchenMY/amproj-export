@@ -40,12 +40,13 @@ def main(tablet):
                 plistlib.dump({'CFBundleIdentifier':BUNDLE,'CFBundleExecutable':'SharePreview','CFBundleName':'Export Share Preview','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','CFBundlePackageType':'APPL','MinimumOSVersion':'14.0','UIDeviceFamily':[1,2],'UILaunchScreen':{}},f)
             source=directory/'preview.m'; source.write_text(fixture,encoding='utf-8')
             sdk=run('xcrun','--sdk','iphonesimulator','--show-sdk-path')
+            swift_libraries=Path(run('xcrun','-f','swiftc')).parent.parent/'lib/swift/iphonesimulator'
             architecture=run('uname','-m')
             swift=directory/'source.o'
             source_fixture=directory/'fixture.o'
             for path,out in [(ROOT/'AMProjExport/AMProjExportSource.swift',swift),(ROOT/'tests/export_source_fixture.swift',source_fixture)]:
                 run('xcrun','swiftc','-sdk',sdk,'-target',f'{architecture}-apple-ios14.0-simulator','-parse-as-library','-O','-module-name','AlightMotion','-emit-object',path,'-o',out)
-            run('xcrun','--sdk','iphonesimulator','clang','-fobjc-arc','-isysroot',sdk,'-mios-simulator-version-min=14.0','-I',ROOT/'tests',f'-L{sdk}/usr/lib/swift','-Wl,-rpath,/usr/lib/swift','-framework','UIKit','-framework','Foundation','-framework','Photos','-framework','AVFoundation','-framework','CoreMedia','-framework','CoreVideo',source,swift,source_fixture,'-o',app/'SharePreview')
+            run('xcrun','--sdk','iphonesimulator','clang','-fobjc-arc','-isysroot',sdk,'-mios-simulator-version-min=14.0','-I',ROOT/'tests',f'-L{sdk}/usr/lib/swift',f'-L{swift_libraries}','-Wl,-rpath,/usr/lib/swift','-framework','UIKit','-framework','Foundation','-framework','Photos','-framework','AVFoundation','-framework','CoreMedia','-framework','CoreVideo',source,swift,source_fixture,'-o',app/'SharePreview')
             run('codesign','--force','--sign','-',app)
             run('xcrun','simctl','boot',device)
             run('xcrun','simctl','bootstatus',device,'-b',timeout=360)

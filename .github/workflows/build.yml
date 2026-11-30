@@ -57,6 +57,7 @@ jobs:
           from inject_dylib import verify_dylib_architecture
 
           required_symbols = {
+              "_AMProjCopyExportSuccessSourceURL",
               "_AMProjBridgeNSURLToSwiftURL",
               "_AMProjCallNativeLocalImportContinuation",
               "_AMProjInstallNativePackageImportBridge",
