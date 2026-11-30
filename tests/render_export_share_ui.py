@@ -28,7 +28,11 @@ def main(tablet):
     runtime=next(r['identifier'] for r in reversed(runtimes) if r.get('isAvailable') and '.iOS-' in r['identifier'])
     if tablet:
         types=json.loads(run('xcrun','simctl','list','devicetypes','--json'))['devicetypes']
-        device_type=next(t['identifier'] for t in types if t['name'].startswith('iPad Pro (11-inch') and 'M4' in t['name'])
+        tablets=[t for t in types if t['name'].startswith('iPad')]
+        if not tablets:
+            raise RuntimeError('This Xcode installation has no iPad simulator device types')
+        selected=next((t for t in tablets if '11' in t['name'] and 'M4' in t['name']),tablets[-1])
+        device_type=selected['identifier']
     else:
         device_type='com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro'
     device=run('xcrun','simctl','create','AM Export Share Check',device_type,runtime)
