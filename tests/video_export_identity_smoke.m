@@ -26,6 +26,7 @@ static void amproj_logCriticalEvent(NSString *name, NSDictionary *fields) {
     lastEventName = name;
     lastEventFields = fields;
 }
+static void *AMProjCopyExportSuccessSourceURL(const void *controller) { (void)controller; return NULL; }
 // AMPROJ_PRODUCTION_VIDEO_IDENTITY
 
 static NSURL *writeFile(NSString *root, NSString *name, NSUInteger length) {

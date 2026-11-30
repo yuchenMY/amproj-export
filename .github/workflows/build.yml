@@ -190,6 +190,9 @@ jobs:
       - name: Render and verify the native update interface
         run: python3 tests/render_app_update_ui.py
 
+      - name: Verify dark export completion and tablet layout
+        run: python3 tests/render_export_share_ui.py
+
       - name: Write build metadata
         run: |
           python3 - <<'PY'
@@ -234,6 +237,7 @@ jobs:
             AMProjExport/AMProjExportBeta.dylib
             AMProjExport/AMHomeUI.dylib
             update-ui-preview/
+            export-share-preview/
 
       - name: Publish Cloud release asset
         if: github.ref_name == 'codex/feature-autfeng-cloud-project-export'

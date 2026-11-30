@@ -15,6 +15,21 @@ def function(signature):
 
 
 class VideoExportIdentityTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Requires Swift/Foundation")
+    def test_swift_source_is_read_without_objc_kvc_or_historical_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "swift-source"
+            compiled = subprocess.run([
+                "xcrun", "swiftc", "-parse-as-library", "-module-name", "AlightMotion",
+                str(ROOT / "AMProjExport/AMProjExportSource.swift"),
+                str(ROOT / "tests/export_source_fixture.swift"),
+                str(ROOT / "tests/export_source_main.swift"), "-o", str(binary),
+            ], capture_output=True, text=True, timeout=60)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            tested = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+            self.assertIn("SWIFT_EXPORT_SOURCE_PASS", tested.stdout)
+
     @unittest.skipUnless(sys.platform == "darwin", "Requires Objective-C/Foundation")
     def test_actual_resolver_rejects_old_assets_and_accepts_small_current_output(self):
         implementation = "\n".join([

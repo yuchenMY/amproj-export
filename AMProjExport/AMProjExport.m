@@ -47,6 +47,7 @@
 #import "AMProjImportArchive.h"
 #import "AMProjNativeImportBridge.h"
 #import "AMProjV865ProjectFlow.h"
+#import "AMProjExportSource.h"
 
 #if AMPROJ_CLOUD_SYNC
 #import "AMCloudSync.h"
@@ -22628,6 +22629,12 @@ static NSURL *AMProjReplicaVerifiedVideoURL(id value) {
 static NSURL *AMProjReplicaVideoURLFromController(UIViewController *controller) {
     NSMutableDictionary<NSString *, NSURL *> *outputs = [NSMutableDictionary dictionary];
     NSString *field = @"";
+    NSURL *sourceURL = AMProjReplicaVerifiedVideoURL(CFBridgingRelease(
+        AMProjCopyExportSuccessSourceURL((__bridge const void *)controller)));
+    if (sourceURL) {
+        outputs[sourceURL.path] = sourceURL;
+        field = @"source.url";
+    }
     // 只读完成页的明确输出字段，不扫描泛用 url/file ivar 或整个应用容器。
     for (NSString *key in @[@"outputURL", @"exportURL", @"savedURL", @"videoURL",
                             @"movieURL", @"outputFileURL", @"exportedVideoURL"]) {
