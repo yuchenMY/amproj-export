@@ -35,7 +35,18 @@ def main(tablet):
         device_type=selected['identifier']
     else:
         device_type='com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro'
-    device=run('xcrun','simctl','create','AM Export Share Check',device_type,runtime)
+    lease_file=ROOT/'update-ui-preview/simulator.json'
+    device=None
+    reused=False
+    if not tablet and lease_file.exists():
+        lease=json.loads(lease_file.read_text())
+        devices=json.loads(run('xcrun','simctl','list','devices','--json'))['devices'].get(runtime,[])
+        owned=next((d for d in devices if d['udid']==lease.get('device') and d['name']=='AM Update UI Check' and d['state']=='Booted'),None)
+        if owned and lease.get('runtime')==runtime:
+            device=owned['udid'];reused=True
+            print('SHARE_UI_REUSE_WARM_IPHONE',flush=True)
+    if device is None:
+        device=run('xcrun','simctl','create','AM Export Share Check',device_type,runtime)
     try:
         with tempfile.TemporaryDirectory(prefix='am-share-ui-') as tmp:
             directory=Path(tmp)
@@ -52,9 +63,10 @@ def main(tablet):
                 run('xcrun','swiftc','-sdk',sdk,'-target',f'{architecture}-apple-ios14.0-simulator','-parse-as-library','-O','-module-name','AlightMotion','-emit-object',path,'-o',out)
             run('xcrun','--sdk','iphonesimulator','clang','-fobjc-arc','-isysroot',sdk,'-mios-simulator-version-min=14.0','-I',ROOT/'tests',f'-L{sdk}/usr/lib/swift',f'-L{swift_libraries}','-Wl,-rpath,/usr/lib/swift','-framework','UIKit','-framework','Foundation','-framework','Photos','-framework','AVFoundation','-framework','CoreMedia','-framework','CoreVideo',source,swift,source_fixture,'-o',app/'SharePreview')
             run('codesign','--force','--sign','-',app)
-            run('xcrun','simctl','boot',device)
-            run('xcrun','simctl','bootstatus',device,'-b',timeout=360)
-            run('xcrun','simctl','install',device,app)
+            if not reused:
+                run('xcrun','simctl','boot',device)
+                run('xcrun','simctl','bootstatus',device,'-b',timeout=360)
+            run('xcrun','simctl','install',device,app,timeout=360)
             container=Path(run('xcrun','simctl','get_app_container',device,BUNDLE,'data'))
             report_file=container/'Documents/share-ui-report.json'
             run('xcrun','simctl','launch',device,BUNDLE,*(['--ipad'] if tablet else []))
@@ -80,6 +92,8 @@ def main(tablet):
     finally:
         subprocess.run(['xcrun','simctl','shutdown',device],capture_output=True,timeout=60)
         subprocess.run(['xcrun','simctl','delete',device],capture_output=True,timeout=60)
+        if reused:
+            lease_file.unlink(missing_ok=True)
 
 if __name__=='__main__':
     main(False)

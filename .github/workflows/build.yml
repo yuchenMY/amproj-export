@@ -189,6 +189,8 @@ jobs:
           PY
 
       - name: Render and verify the native update interface
+        env:
+          AM_UI_REUSE_SIMULATOR: '1'
         run: python3 tests/render_app_update_ui.py
 
       - name: Verify dark export completion and tablet layout
@@ -225,6 +227,7 @@ jobs:
           PY
 
       - name: Upload artifact
+        if: always()
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:

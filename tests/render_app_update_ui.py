@@ -1,5 +1,6 @@
 """Render and check the production UIKit update view on an isolated iOS simulator."""
 import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -26,6 +27,7 @@ def main():
     types = json.loads(run("xcrun", "simctl", "list", "devicetypes", "--json"))["devicetypes"]
     device_type = next(item["identifier"] for item in types if item["name"] == "iPhone 13 Pro")
     device = run("xcrun", "simctl", "create", "AM Update UI Check", device_type, runtime)
+    keep_for_export = False
     try:
         with tempfile.TemporaryDirectory(prefix="am-update-ui-") as temporary:
             app = Path(temporary) / "UpdatePreview.app"
@@ -38,7 +40,7 @@ def main():
             run("xcrun", "simctl", "boot", device)
             run("xcrun", "simctl", "bootstatus", device, "-b", timeout=360)
             run("xcrun", "simctl", "status_bar", device, "override", "--time", "9:41", "--batteryState", "charged", "--batteryLevel", "100")
-            run("xcrun", "simctl", "install", device, str(app))
+            run("xcrun", "simctl", "install", device, str(app), timeout=360)
             reports = {}
             for name, args in [("install", []), ("preparing", ["--busy"]), ("association", ["--association"]), ("large-text", ["--association", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])]:
                 if reports:
@@ -62,10 +64,14 @@ def main():
                 run("xcrun", "simctl", "io", device, "screenshot", str(OUTPUT / (name + ".png")))
                 reports[name] = report
             (OUTPUT / "validation.json").write_text(json.dumps(reports, indent=2))
+            if os.environ.get("AM_UI_REUSE_SIMULATOR") == "1":
+                (OUTPUT / "simulator.json").write_text(json.dumps({"device": device, "runtime": runtime, "name": "AM Update UI Check"}))
+                keep_for_export = True
             print("APP_UPDATE_UI_PREVIEW_PASS")
     finally:
-        subprocess.run(["xcrun", "simctl", "shutdown", device], capture_output=True, timeout=60)
-        subprocess.run(["xcrun", "simctl", "delete", device], capture_output=True, timeout=60)
+        if not keep_for_export:
+            subprocess.run(["xcrun", "simctl", "shutdown", device], capture_output=True, timeout=60)
+            subprocess.run(["xcrun", "simctl", "delete", device], capture_output=True, timeout=60)
 
 
 if __name__ == "__main__":
