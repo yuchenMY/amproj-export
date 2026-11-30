@@ -17,7 +17,7 @@ def run(*args,timeout=180):
     if result.returncode: raise RuntimeError(result.stdout+result.stderr)
     return result.stdout.strip()
 
-def main():
+def main(tablet):
     OUTPUT.mkdir(exist_ok=True)
     code=(ROOT/'AMProjExport/AMProjExport.m').read_text(encoding='utf-8')
     start=code.index('// ── 导出完成页替换')
@@ -26,7 +26,12 @@ def main():
     fixture=fixture.replace('// AMPROJ_PRODUCTION_SHARE_UI',production)
     runtimes=json.loads(run('xcrun','simctl','list','runtimes','--json'))['runtimes']
     runtime=next(r['identifier'] for r in reversed(runtimes) if r.get('isAvailable') and '.iOS-' in r['identifier'])
-    device=run('xcrun','simctl','create','AM Export Share Check','com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro',runtime)
+    if tablet:
+        types=json.loads(run('xcrun','simctl','list','devicetypes','--json'))['devicetypes']
+        device_type=next(t['identifier'] for t in types if t['name'].startswith('iPad Pro (11-inch') and 'M4' in t['name'])
+    else:
+        device_type='com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro'
+    device=run('xcrun','simctl','create','AM Export Share Check',device_type,runtime)
     try:
         with tempfile.TemporaryDirectory(prefix='am-share-ui-') as tmp:
             directory=Path(tmp)
@@ -47,7 +52,7 @@ def main():
             run('xcrun','simctl','install',device,app)
             container=Path(run('xcrun','simctl','get_app_container',device,BUNDLE,'data'))
             report_file=container/'Documents/share-ui-report.json'
-            run('xcrun','simctl','launch',device,BUNDLE)
+            run('xcrun','simctl','launch',device,BUNDLE,*(['--ipad'] if tablet else []))
             deadline=time.monotonic()+60
             while not report_file.exists() and time.monotonic()<deadline: time.sleep(.25)
             if not report_file.exists():
@@ -55,16 +60,22 @@ def main():
                 raise RuntimeError('Missing UI report: '+logs[-12000:])
             reports=json.loads(report_file.read_text())
             for name,report in reports.items():
-                assert report['darkPage'] and report['currentOutput'] and report['fullScreen'],report
+                assert report['darkPage'] and report['currentOutput'] and report['fullScreen'] and report['conflictingOutputRejected'],report
+                assert report['tabletTraits']==tablet,report
                 assert report['controlsVisible'] and report['playerFits'],report
                 assert sorted(report['buttons'])==sorted(['节省','分享','关闭']),report
                 assert 100 < report['previewWidth'] <= min(640,report['width']),report
                 assert report['filmstripFrames'] > 0,report
                 shutil.copyfile(container/f'Documents/{name}.png',OUTPUT/f'{name}.png')
-            (OUTPUT/'validation.json').write_text(json.dumps(reports,ensure_ascii=False,indent=2),encoding='utf-8')
+            report_path=OUTPUT/'validation.json'
+            previous=json.loads(report_path.read_text()) if tablet and report_path.exists() else {}
+            previous.update(reports)
+            report_path.write_text(json.dumps(previous,ensure_ascii=False,indent=2),encoding='utf-8')
             print('EXPORT_SHARE_UI_PASS',json.dumps(reports,ensure_ascii=False),flush=True)
     finally:
         subprocess.run(['xcrun','simctl','shutdown',device],capture_output=True,timeout=60)
         subprocess.run(['xcrun','simctl','delete',device],capture_output=True,timeout=60)
 
-if __name__=='__main__': main()
+if __name__=='__main__':
+    main(False)
+    main(True)

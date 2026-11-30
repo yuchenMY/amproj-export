@@ -15,6 +15,7 @@ struct ExportPreviewSource {
 final class ExportSuccessVC: CompletionBase {
     // Intentionally not @objc: KVC cannot read this Swift struct.
     var source = ExportPreviewSource(type: .video, url: URL(fileURLWithPath: "/initial.mp4"), mimeType: "video/mp4")
+    @objc var videoURL: NSURL?
 }
 
 @_cdecl("AMProjMakeExportSourceFixture")

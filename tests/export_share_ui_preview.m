@@ -50,6 +50,12 @@ static NSURL *makeVideo(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSURL *url=makeVideo();
         UIViewController *source=CFBridgingRelease(AMProjMakeExportSourceFixture((__bridge const void *)url));
+        NSURL *oldURL=[url.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"previous.mp4"];
+        [NSFileManager.defaultManager removeItemAtURL:oldURL error:nil];
+        NSCAssert([NSFileManager.defaultManager copyItemAtURL:url toURL:oldURL error:nil],@"old output fixture");
+        [source setValue:oldURL forKey:@"videoURL"];
+        NSCAssert(AMProjReplicaShareVideo(source)==nil,@"conflicting old KVC output must not be played");
+        [source setValue:nil forKey:@"videoURL"];
         AMProjShareVideoReplicaVC *page=(id)AMProjReplicaShareVideo(source);
         NSCAssert([page isKindOfClass:AMProjShareVideoReplicaVC.class],@"Swift source must open dark completion, not native fallback");
         NSCAssert([page.videoURL isEqual:url],@"preview must use this completion's output");
@@ -63,6 +69,8 @@ static NSURL *makeVideo(void) {
                 @{ @"name":@"ipad-portrait", @"width":@1024, @"height":@1366 },
                 @{ @"name":@"ipad-landscape", @"width":@1366, @"height":@1024 }
             ]) {
+                BOOL tablet=[NSProcessInfo.processInfo.arguments containsObject:@"--ipad"];
+                if([scenario[@"name"] hasPrefix:@"ipad"] != tablet) continue;
                 CGSize size=CGSizeMake([scenario[@"width"] doubleValue],[scenario[@"height"] doubleValue]);
                 page.view.frame=(CGRect){CGPointZero,size};
                 for(int pass=0;pass<3;pass++){[page.view setNeedsLayout];[page.view layoutIfNeeded];}
@@ -74,7 +82,7 @@ static NSURL *makeVideo(void) {
                         if([@[@"节省",@"分享",@"关闭"] containsObject:title]){[buttons addObject:title];CGRect rect=[view convertRect:view.bounds toView:page.view];controlsVisible &= CGRectContainsRect(page.view.bounds,rect) && rect.size.height>1;}}}
                 CGRect playerRect=page.playerLayer.frame;
                 BOOL playerFits=CGRectContainsRect(CGRectInset(preview.bounds,-1,-1),playerRect);
-                NSDictionary *report=@{@"darkPage":@([page isKindOfClass:AMProjShareVideoReplicaVC.class]),@"currentOutput":@([page.videoURL isEqual:url]),@"buttons":buttons,@"controlsVisible":@(controlsVisible),@"previewWidth":@(preview.bounds.size.width),@"playerFits":@(playerFits),@"filmstripFrames":@(page.filmstripStack.arrangedSubviews.count),@"fullScreen":@(page.modalPresentationStyle==UIModalPresentationFullScreen),@"width":@(size.width),@"height":@(size.height)};
+                NSDictionary *report=@{@"darkPage":@([page isKindOfClass:AMProjShareVideoReplicaVC.class]),@"currentOutput":@([page.videoURL isEqual:url]),@"conflictingOutputRejected":@YES,@"tabletTraits":@(page.traitCollection.userInterfaceIdiom==UIUserInterfaceIdiomPad),@"buttons":buttons,@"controlsVisible":@(controlsVisible),@"previewWidth":@(preview.bounds.size.width),@"playerFits":@(playerFits),@"filmstripFrames":@(page.filmstripStack.arrangedSubviews.count),@"fullScreen":@(page.modalPresentationStyle==UIModalPresentationFullScreen),@"width":@(size.width),@"height":@(size.height)};
                 reports[scenario[@"name"]]=report;
                 UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:size];
                 UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context){(void)context;[page.view drawViewHierarchyInRect:page.view.bounds afterScreenUpdates:YES];}];
