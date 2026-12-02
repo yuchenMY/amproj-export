@@ -7,7 +7,8 @@ import sys
 def array(data):return '{'+','.join(str(value) for value in data)+'}'
 
 def main(root):
-    root=Path(root).resolve();compiler=subprocess.check_output(['xcrun','-f','clang'],text=True).strip()
+    root=Path(root).resolve();compiler=subprocess.check_output(['xcrun','--sdk','macosx','-f','clang'],text=True).strip()
+    sdk=subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
     counts=[]
     for manifest in sorted(root.rglob('source-manifests.json')):
         for unit in json.loads(manifest.read_text()):
@@ -38,7 +39,7 @@ int main(void) {{ @autoreleasepool {{
 '''
             source=Path(unit['output']).with_suffix('.runtime-test.m');source.write_text(main_source)
             output=source.with_suffix('.exe')
-            subprocess.run([compiler,'-O2','-fobjc-arc','-I',str(Path(__file__).parent),str(source),'-framework','Foundation','-o',str(output)],check=True)
+            subprocess.run([compiler,'-isysroot',sdk,'-O2','-fobjc-arc','-I',str(Path(__file__).parent),str(source),'-framework','Foundation','-o',str(output)],check=True)
             subprocess.run([str(output)],check=True,timeout=60)
             counts.append({'file':Path(unit['source']).name,'literals':len(records),'concurrentWorkers':8})
     assert counts
