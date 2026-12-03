@@ -3,7 +3,7 @@ name: Build protected release dylibs
 on:
   push:
     branches: ['codex/dylib-protection-*']
-    paths: ['protection/**', '.github/workflows/protect-dylibs.yml']
+    paths: ['protection/**', 'AMProjExport/AMDeviceAuthorizationKey.*', 'server_patches/in_app_update/**', '.github/workflows/protect-dylibs.yml']
   workflow_dispatch:
 
 permissions:
@@ -19,6 +19,16 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m pip install pycryptodome==3.23.0
+      - name: Compile the iOS device authorization helper
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc -fblocks \
+            -Wall -Wextra -Werror -c AMProjExport/AMDeviceAuthorizationKey.m -o /tmp/AMDeviceAuthorizationKey.o
+      - name: Test device authorization and website update contracts
+        working-directory: server_patches/in_app_update
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Source selection regression checks
         run: python3 -m unittest discover -s protection -p 'test_*.py' -v
       - name: Build the unchanged baseline

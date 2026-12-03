@@ -52,3 +52,48 @@ npm test
 测试执行真实 HTTP 路由、授权校验和 ZIP 元数据处理，数据库和证书资格检查使用替身；不生成真实用户签名任务，也不等价 MySQL 并发、zsign 或实机安装验收。CI 另执行原生 Foundation 策略测试并编译 iOS dylib。
 
 发布前仍需实机确认：首次描述文件登记返回 App、网站签名安装授权自动读取、更新签名完成、系统安装确认、同 Bundle 覆盖后工程保留。不要仅凭 openURL 回调宣称安装成功。
+## Device authorization rollout
+
+`device-authorization.js` and `device-authorization-flow.js` implement the local
+decision and signed-lease exchange. The SQL migration and MySQL adapter hold
+separate confirmation, challenge, and binding records. The route adapter
+requires a trusted installation authenticator before it can be registered.
+These routes are not enabled on the production website. Do not reuse the
+existing `AMAppUpdate` token as device proof.
+
+- An existing binding renews without UI after the same device key signs a fresh
+  challenge. Certificate renewals that retain the signing app identity and key
+  can use the same binding.
+- A device registered before the rollout can activate without UI when the
+  website signing service has verified a migration proof for that device,
+  signing app identity and new key. A historical database row or an IPA receipt
+  alone does not provide that proof.
+- New devices require a successful website confirmation once. The browser
+  confirmation authorizes one specific pending challenge key. New devices must
+  not be grandfathered just because their signing and registration have already
+  finished by the time they open the app.
+- A change that makes the original key inaccessible needs a new proof. A
+  verified signing-service migration can cover it. If not, the user confirms
+  again. Owner LCSign testing requires an explicit device grant.
+
+Before enabling the route, run `device-authorization.sql` in a staging database,
+connect the verified website registration and release identity adapter, and
+provide `authenticate(req, executor)` to `registerDeviceAuthorization`. It must
+derive `deviceId`, `identity`, `confirmationId`, and `ownerTesting` from trusted
+server records. With a non-null executor, qualification must be refreshed using
+that transaction. Restrict the rate of challenge creation and confirmation
+issuance, and call `purgeExpired` from the existing maintenance scheduler.
+The adapter consumes the short-lived challenge and confirmation and establishes
+the binding in one transaction. It locks the live device record to recheck
+device permission and Beta access before releasing the grant.
+The server signs grants for 24 hours. The app must verify the signature with the
+issuer's public key and match the grant to the host and the key it can use on
+that device. Server-owned features must require the same authorization. Keep
+the private issuer key on the server.
+
+The companion `AMDeviceAuthorizationKey` uses a device-only Secure Enclave key
+and verifies the signed lease. The integration must provide the expected device
+and team from its verified context, and pin the issuer key in the client build.
+The standalone helpers are currently outside the shipped app's startup and
+feature flows. A device's proof of key possession is distinct from attestation
+of app identity or of the storage used for a submitted public key.
