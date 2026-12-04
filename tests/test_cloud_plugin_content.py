@@ -26,22 +26,28 @@ class CloudPluginContentTests(unittest.TestCase):
     def test_real_commoncrypto_and_filesystem(self):
         declarations = SOURCE[SOURCE.index("extern CCCryptorStatus"):
                               SOURCE.index("#import <UIKit/UIKit.h>")]
+        parser = SOURCE[
+            SOURCE.index("static NSString *AMCloudPluginsNormalizeEffectResourceReference("):
+            SOURCE.index("static NSString *const AMCloudPluginsDirectoryName")
+        ]
         signatures = [
+            "static AMCloudPluginsEffectIdentityParser *AMCloudPluginsParseEffectData(",
             "static BOOL AMCloudPluginsContentDataIsEncrypted(",
             "static NSData *AMCloudPluginsEncryptContentData(",
             "static NSData *AMCloudPluginsDecryptContentData(",
             "static BOOL AMCloudPluginsURLIsUnderCloudRoot(",
             "static NSData *AMCloudPluginsReadContentData(NSURL *URL) {",
+            "static BOOL AMCloudPluginsResourceNameIsSafe(NSString *name) {",
+            "static BOOL AMCloudPluginsWriteServingFile(",
             "static NSURL *AMCloudPluginsServingURLForCloudURL(",
             "static void AMCloudPluginsWipeServingCache(",
-            "static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs(",
             "static NSArray<NSURL *> *AMCloudPluginsMergeServingResourceURLs(",
             "static NSArray<NSURL *> *AMCloudBundleURLsHook(",
             "static NSURL *AMCloudBundleURLHook(",
             "static NSArray<NSString *> *AMCloudBundlePathsHook(",
             "static NSString *AMCloudBundlePathHook(",
         ]
-        functions = "\n".join(function(signature) for signature in signatures)
+        functions = parser + "\n".join(function(signature) for signature in signatures)
         # Isolate the production file manager's cache directory in the test sandbox.
         functions = functions.replace("NSFileManager.defaultManager", "AMTestManager()")
         fixture = (ROOT / "tests/cloud_plugin_content_smoke.m").read_text(encoding="utf-8")

@@ -92,7 +92,9 @@ int main(int argc, const char *argv[]) {
         [vector appendData:[NSMutableData dataWithLength:12]];
         [vector appendData:hex(@"cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")];
         assert([AMCloudPluginsDecryptContentData(vector, nil) isEqual:[NSMutableData dataWithLength:16]]);
-        NSData *xml = [@"<effect id='com.autfeng.effects.Lens-gxbc'/>" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *xml = [@"<effect id='com.autfeng.effects.Lens-gxbc' thumb='thumb/Lens.png'/>"
+            dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *thumbnail = hex(@"89504e470d0a1a0a");
         NSData *stored = AMCloudPluginsEncryptContentData(xml, nil);
         assert(stored.length == xml.length + 33);
         assert(AMCloudPluginsContentDataIsEncrypted(stored));
@@ -109,22 +111,54 @@ int main(int argc, const char *argv[]) {
         contentKey = [NSMutableData dataWithLength:32];
         cloudResource = [root URLByAppendingPathComponent:@"catalog/BuiltinEffects/lens.xml"];
         writeData(stored, cloudResource);
+        NSURL *cloudThumbnail = [cloudResource.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"thumb/Lens.png"];
+        NSData *storedThumbnail = AMCloudPluginsEncryptContentData(thumbnail, nil);
+        writeData(storedThumbnail, cloudThumbnail);
         assert([AMCloudPluginsReadContentData(cloudResource) isEqual:xml]);
         assert(![AMTestManager() fileExistsAtPath:caches.path]);
         NSURL *served = AMCloudPluginsServingURLForCloudURL(cloudResource);
         assert(served && ![served isEqual:cloudResource]);
         assert([[NSData dataWithContentsOfURL:served] isEqual:xml]);
+        NSURL *servedThumbnail = [served.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"thumb/Lens.png"];
+        assert([[NSData dataWithContentsOfURL:servedThumbnail] isEqual:thumbnail]);
+        assert([[NSData dataWithContentsOfURL:cloudThumbnail] isEqual:storedThumbnail]);
         assert([[AMTestManager() attributesOfItemAtPath:served.path error:nil][NSFilePosixPermissions] unsignedIntValue] == 0600);
         assert([AMCloudPluginsServingURLForCloudURL(cloudResource) isEqual:served]);
         assert([[NSData dataWithContentsOfURL:cloudResource] isEqual:stored]);
         AMCloudPluginsWipeServingCache();
         assert(![AMTestManager() fileExistsAtPath:served.path]);
         assert([AMCloudPluginsServingURLForCloudURL(cloudResource) isEqual:served]);
+        assert([[NSData dataWithContentsOfURL:servedThumbnail] isEqual:thumbnail]);
+        NSData *updatedThumbnail = hex(@"89504e470d0a1a0a00");
+        writeData(AMCloudPluginsEncryptContentData(updatedThumbnail, nil), cloudThumbnail);
+        NSURL *updatedThumbXML = AMCloudPluginsServingURLForCloudURL(cloudResource);
+        assert(![updatedThumbXML isEqual:served]);
+        NSURL *updatedThumbURL = [updatedThumbXML.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"thumb/Lens.png"];
+        assert([[NSData dataWithContentsOfURL:updatedThumbURL] isEqual:updatedThumbnail]);
+        writeData(corrupt, cloudThumbnail);
+        NSURL *noThumbXML = AMCloudPluginsServingURLForCloudURL(cloudResource);
+        assert([[NSData dataWithContentsOfURL:noThumbXML] isEqual:xml]);
+        assert(![AMTestManager() fileExistsAtPath:[noThumbXML.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"thumb/Lens.png"].path]);
         NSData *updated = [@"<effect id='updated'/>" dataUsingEncoding:NSUTF8StringEncoding];
         writeData(AMCloudPluginsEncryptContentData(updated, nil), cloudResource);
         NSURL *newServed = AMCloudPluginsServingURLForCloudURL(cloudResource);
         assert(![newServed isEqual:served]);
         assert([[NSData dataWithContentsOfURL:newServed] isEqual:updated]);
+        NSURL *outside = [cloudResource.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"outside.png"];
+        writeData(storedThumbnail, outside);
+        NSData *escaping = [@"<effect id='unsafe-thumb' thumb='../outside.png'/>"
+            dataUsingEncoding:NSUTF8StringEncoding];
+        writeData(AMCloudPluginsEncryptContentData(escaping, nil), cloudResource);
+        NSURL *servedEscaping = AMCloudPluginsServingURLForCloudURL(cloudResource);
+        assert([[NSData dataWithContentsOfURL:servedEscaping] isEqual:escaping]);
+        assert(![AMTestManager() fileExistsAtPath:
+            [servedEscaping.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent
+                URLByAppendingPathComponent:@"outside.png"].path]);
         bundleResource = [temporary URLByAppendingPathComponent:@"bundle/lens.xml"];
         writeData(xml, bundleResource);
         assert([AMCloudPluginsServingURLForCloudURL(bundleResource) isEqual:bundleResource]);

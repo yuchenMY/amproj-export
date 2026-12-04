@@ -31,6 +31,8 @@ jobs:
           npm test
       - name: Source selection regression checks
         run: python3 -m unittest discover -s protection -p 'test_*.py' -v
+      - name: Test cloud effect resource serving
+        run: python3 -m unittest discover -s tests -p 'test_cloud_plugin_content.py' -v
       - name: Build the unchanged baseline
         working-directory: AMProjExport
         run: |

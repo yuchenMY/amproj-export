@@ -22,6 +22,7 @@ CCCryptorGCMOneshotDecrypt(uint32_t alg, const void *key, size_t keyLength,
 
 // r90 内容静态加密：解密感知读取（定义在 root URL 助手之后）。
 static NSData *AMCloudPluginsReadContentData(NSURL *URL);
+static BOOL AMCloudPluginsResourceNameIsSafe(NSString *name);
 
 static NSString *AMCloudPluginsNormalizeEffectResourceReference(NSString *value) {
     if (![value isKindOfClass:NSString.class]) return nil;
@@ -871,6 +872,20 @@ static NSData *AMCloudPluginsReadContentData(NSURL *URL) {
     return AMCloudPluginsDecryptContentData(raw, nil);
 }
 
+static BOOL AMCloudPluginsWriteServingFile(NSData *data, NSURL *destination) {
+    NSNumber *exists = nil;
+    if ([destination getResourceValue:&exists forKey:NSURLIsRegularFileKey error:nil] &&
+        exists.boolValue) return YES;
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager createDirectoryAtURL:destination.URLByDeletingLastPathComponent
+            withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700}
+            error:nil]) return NO;
+    if (![data writeToURL:destination options:NSDataWritingAtomic error:nil]) return NO;
+    [manager setAttributes:@{NSFilePosixPermissions: @0600}
+                ofItemAtPath:destination.path error:nil];
+    return YES;
+}
+
 // 运行时 AM 通过 Bundle Hook 拿到的是文件路径；密文文件在这里解到
 // Caches 临时副本返回（退后台/授权失效即清）。明文（未迁移存量）原样返回。
 static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
@@ -879,15 +894,30 @@ static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
     if (!raw.length || !AMCloudPluginsContentDataIsEncrypted(raw)) return cloudURL;
     NSData *plain = AMCloudPluginsDecryptContentData(raw, nil);
     if (!plain.length) return nil;
+
+    // 效果列表从 XML 所在目录查找 thumb 指向的相对路径。
+    NSString *thumbnailPath = nil;
+    NSData *thumbnail = nil;
+    if ([cloudURL.pathExtension caseInsensitiveCompare:@"xml"] == NSOrderedSame) {
+        AMCloudPluginsEffectIdentityParser *effect = AMCloudPluginsParseEffectData(plain, nil);
+        NSString *reference = effect.rootAttributes[@"thumb"];
+        if (AMCloudPluginsResourceNameIsSafe(reference) && ![reference containsString:@"\\"] &&
+            [@[@"png", @"jpg", @"jpeg", @"webp"] containsObject:reference.pathExtension.lowercaseString]) {
+            thumbnailPath = reference;
+            NSURL *source = [cloudURL.URLByDeletingLastPathComponent
+                URLByAppendingPathComponent:thumbnailPath];
+            thumbnail = AMCloudPluginsReadContentData(source);
+        }
+    }
     NSURL *serveRoot = [NSFileManager.defaultManager
         URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
     serveRoot = [serveRoot URLByAppendingPathComponent:@"AMCloudPluginsServe"
                                            isDirectory:YES];
-    // 同一路径更新内容后必须使用新副本，避免复用旧版本效果。
+    // XML 或缩略图更新后使用新路径，避免沿用旧缓存。
     NSData *pathData = [cloudURL.path dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(pathData.bytes, (CC_LONG)pathData.length, digest);
-    NSMutableString *key = [NSMutableString stringWithCapacity:32];
+    NSMutableString *key = [NSMutableString stringWithCapacity:48];
     for (NSUInteger index = 0; index < 8; index++) {
         [key appendFormat:@"%02x", digest[index]];
     }
@@ -895,21 +925,19 @@ static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
     for (NSUInteger index = 0; index < 8; index++) {
         [key appendFormat:@"%02x", digest[index]];
     }
-    NSURL *destination = [[[serveRoot URLByAppendingPathComponent:key
-                                                     isDirectory:YES]
-        URLByAppendingPathComponent:cloudURL.lastPathComponent] URLByStandardizingPath];
-    NSNumber *exists = nil;
-    if (![destination getResourceValue:&exists forKey:NSURLIsRegularFileKey
-                                 error:nil] || !exists.boolValue) {
-        if (![NSFileManager.defaultManager createDirectoryAtURL:
-                destination.URLByDeletingLastPathComponent
-                withIntermediateDirectories:YES
-                attributes:@{NSFilePosixPermissions: @0700} error:nil]) return nil;
-        if (![plain writeToURL:destination options:NSDataWritingAtomic error:nil]) return nil;
-        [NSFileManager.defaultManager setAttributes:
-            @{NSFilePosixPermissions: @0600} ofItemAtPath:destination.path error:nil];
+    if (thumbnail.length) {
+        CC_SHA256(thumbnail.bytes, (CC_LONG)thumbnail.length, digest);
+        for (NSUInteger index = 0; index < 8; index++) {
+            [key appendFormat:@"%02x", digest[index]];
+        }
     }
-    return destination;
+    NSURL *directory = [serveRoot URLByAppendingPathComponent:key isDirectory:YES];
+    if (thumbnail.length) {
+        NSURL *imageURL = [directory URLByAppendingPathComponent:thumbnailPath];
+        AMCloudPluginsWriteServingFile(thumbnail, imageURL);
+    }
+    NSURL *destination = [directory URLByAppendingPathComponent:cloudURL.lastPathComponent];
+    return AMCloudPluginsWriteServingFile(plain, destination) ? destination : nil;
 }
 
 static void AMCloudPluginsWipeServingCache(void) {
@@ -2306,8 +2334,8 @@ static BOOL AMCloudPluginsShouldUseCloudResource(NSURL *cloudURL, NSURL *bundled
     return useCloud;
 }
 
-static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs(NSArray<NSURL *> *bundled,
-                                                          NSArray<NSURL *> *cloud) {
+static NSArray<NSURL *> *AMCloudPluginsMergeServingResourceURLs(
+    NSArray<NSURL *> *bundled, NSArray<NSURL *> *cloud) {
     if (cloud.count == 0) return bundled ?: @[];
     NSMutableDictionary<NSString *, NSURL *> *remaining = [NSMutableDictionary dictionary];
     for (NSURL *URL in cloud) {
@@ -2315,8 +2343,8 @@ static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs(NSArray<NSURL *> *bundl
         if (key.length) remaining[key] = URL;
     }
     NSMutableArray<NSURL *> *merged = [NSMutableArray arrayWithCapacity:bundled.count + cloud.count];
-    for (NSURL *URL in bundled ?: @[]) {
-        NSString *key = URL.lastPathComponent.precomposedStringWithCanonicalMapping.lowercaseString;
+    for (NSURL *bundledURL in bundled ?: @[]) {
+        NSString *key = bundledURL.lastPathComponent.precomposedStringWithCanonicalMapping.lowercaseString;
         NSURL *replacement = key.length ? remaining[key] : nil;
         if (replacement) {
             [remaining removeObjectForKey:key];
@@ -2324,10 +2352,11 @@ static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs(NSArray<NSURL *> *bundl
             // rebuilt atomically. Returning that copy for unchanged files
             // changes the resource root seen by Alight Motion and breaks its
             // native recommendation cache. Only expose actual overrides.
-            [merged addObject:AMCloudPluginsShouldUseCloudResource(replacement, URL)
-                ? replacement : URL];
+            NSURL *served = AMCloudPluginsShouldUseCloudResource(replacement, bundledURL)
+                ? AMCloudPluginsServingURLForCloudURL(replacement) : nil;
+            [merged addObject:served ?: bundledURL];
         } else {
-            [merged addObject:URL];
+            [merged addObject:bundledURL];
         }
     }
     NSArray<NSURL *> *newURLs = [remaining.allValues
@@ -2335,19 +2364,11 @@ static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs(NSArray<NSURL *> *bundl
             return [left.lastPathComponent compare:right.lastPathComponent
                                             options:NSCaseInsensitiveSearch];
         }];
-    [merged addObjectsFromArray:newURLs];
-    return merged;
-}
-
-static NSArray<NSURL *> *AMCloudPluginsMergeServingResourceURLs(
-    NSArray<NSURL *> *bundled, NSArray<NSURL *> *cloud) {
-    NSMutableArray<NSURL *> *serving = [NSMutableArray arrayWithCapacity:cloud.count];
-    for (NSURL *URL in cloud) {
+    for (NSURL *URL in newURLs) {
         NSURL *served = AMCloudPluginsServingURLForCloudURL(URL);
-        if (served) [serving addObject:served];
+        if (served) [merged addObject:served];
     }
-    // 解密失败的云覆盖不参与合并，保留随包附带的可用效果。
-    return AMCloudPluginsMergeResourceURLs(bundled, serving);
+    return merged;
 }
 
 static BOOL AMCloudPluginsResourceNameIsSafe(NSString *name) {

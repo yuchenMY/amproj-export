@@ -899,8 +899,8 @@ class CloudSyncSourceTests(unittest.TestCase):
         self.assertIn('caseInsensitiveCompare:@"BuiltinEffects"', PLUGINS)
         self.assertIn("remaining[key] = URL", PLUGINS)
         self.assertIn("AMCloudPluginsShouldUseCloudResource", PLUGINS)
-        self.assertIn("? replacement : URL", PLUGINS)
-        self.assertIn("[merged addObjectsFromArray:newURLs]", PLUGINS)
+        self.assertIn("[merged addObject:served ?: bundledURL]", PLUGINS)
+        self.assertIn("if (served) [merged addObject:served]", PLUGINS)
         self.assertIn("contentsOfDirectoryAtURL", PLUGINS)
         # r90：禁令针对 Hook 服务路径；后台加密巡检（插件队列维护路径）
         # 用 enumeratorAtURL 做整树深扫，不影响服务语义。
@@ -937,7 +937,7 @@ class CloudSyncSourceTests(unittest.TestCase):
         self.assertIn("objectForKey:cacheKey", files)
         self.assertIn("setObject:result forKey:cacheKey", files)
         decision = PLUGINS.split("static BOOL AMCloudPluginsShouldUseCloudResource", 1)[1]
-        decision = decision.split("static NSArray<NSURL *> *AMCloudPluginsMergeResourceURLs", 1)[0]
+        decision = decision.split("static NSArray<NSURL *> *AMCloudPluginsMergeServingResourceURLs", 1)[0]
         self.assertIn("objectForKey:cacheKey", decision)
         self.assertIn("setObject:@(useCloud) forKey:cacheKey", decision)
 
@@ -1823,7 +1823,9 @@ class AntiExtractionR90Tests(unittest.TestCase):
             "static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {", 1)[1]
         block = block.split("static void AMCloudPluginsWipeServingCache", 1)[0]
         self.assertIn("CC_SHA256(pathData.bytes", block)
-        self.assertIn("NSURLIsRegularFileKey", block)
+        writer = PLUGINS.split("static BOOL AMCloudPluginsWriteServingFile(", 1)[1]
+        writer = writer.split("\n}\n", 1)[0]
+        self.assertIn("NSURLIsRegularFileKey", writer)
 
     def test_token_mirror_excluded_from_backup(self):
         self.assertIn("NSURLIsExcludedFromBackupKey", CLOUD)
