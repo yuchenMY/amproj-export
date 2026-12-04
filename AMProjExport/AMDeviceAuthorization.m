@@ -2,7 +2,6 @@
 #import "AMDeviceAuthorization.h"
 #import "AMDeviceAuthorizationKey.h"
 #import "AMDeviceLeaseVerifier.h"
-#import "AMAppUpdatePolicy.h"
 #import "AMProjZIPWriter.h"
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -10,6 +9,14 @@
 
 static NSString *const AMDeviceAuthOrigin = @"https://am.ayakameow.cn";
 static NSTimeInterval const AMDeviceAuthRenewThreshold = 12 * 3600.0;
+
+static BOOL AMAuthTrustedURL(NSURL *url, NSString *pathPrefix) {
+    return [url.scheme.lowercaseString isEqual:@"https"] &&
+           [url.host.lowercaseString isEqual:@"am.ayakameow.cn"] &&
+           !url.user.length && !url.password.length &&
+           (!url.port || url.port.integerValue == 443) &&
+           [url.path hasPrefix:pathPrefix];
+}
 
 static UIColor *AMAuthInk(void) { return [UIColor colorWithRed:0.141 green:0.149 blue:0.216 alpha:1]; }
 static UIColor *AMAuthAccent(void) { return [UIColor colorWithRed:0.043 green:0.486 blue:0.451 alpha:1]; }
@@ -263,7 +270,7 @@ static NSArray<NSURL *> *AMAuthExportAllLocalProjects(NSURL *tempDir, NSError **
 - (void)pollStatusOnce {
     if (self.finished || !self.sessionToken.length) return;
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/api/device-authorization/session/%@/status", AMDeviceAuthOrigin, self.sessionToken]];
-    if (!AMAppUpdateTrustedURL(url, @"/api/device-authorization/session/")) return;
+    if (!AMAuthTrustedURL(url, @"/api/device-authorization/session/")) return;
     __weak typeof(self) weakSelf = self;
     [[self.pollSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (!weakSelf || weakSelf.finished) return;
@@ -287,7 +294,7 @@ static NSArray<NSURL *> *AMAuthExportAllLocalProjects(NSURL *tempDir, NSError **
     (void)userContentController;
     if (self.finished || ![message.name isEqualToString:@"amDeviceAuth"]) return;
     NSURL *originURL = message.frameInfo.request.URL;
-    if (!AMAppUpdateTrustedURL(originURL, @"/authorize-device/")) return;
+    if (!AMAuthTrustedURL(originURL, @"/authorize-device/")) return;
     if (![message.body isKindOfClass:NSDictionary.class]) return;
     NSDictionary *body = message.body;
     if ([body[@"status"] isEqual:@"confirmed"]) {
@@ -301,7 +308,7 @@ static NSArray<NSURL *> *AMAuthExportAllLocalProjects(NSURL *tempDir, NSError **
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
     NSURL *url = action.request.URL;
-    BOOL trusted = AMAppUpdateTrustedURL(url, @"/");
+    BOOL trusted = AMAuthTrustedURL(url, @"/");
     BOOL profile = trusted && [url.path hasPrefix:@"/udid/mobileconfig/"];
     if (profile) {
         decisionHandler(WKNavigationActionPolicyCancel);
@@ -667,7 +674,7 @@ static NSArray<NSURL *> *AMAuthExportAllLocalProjects(NSURL *tempDir, NSError **
 
 - (void)postJSONPath:(NSString *)path body:(NSDictionary *)body completion:(void (^)(NSDictionary * _Nullable, NSInteger, NSError * _Nullable))completion {
     NSURL *url = [NSURL URLWithString:[AMDeviceAuthOrigin stringByAppendingString:path]];
-    if (!AMAppUpdateTrustedURL(url, @"/api/device-authorization/")) {
+    if (!AMAuthTrustedURL(url, @"/api/device-authorization/")) {
         if (completion) completion(nil, 0, [NSError errorWithDomain:@"AMDeviceAuth" code:-1 userInfo:nil]);
         return;
     }
@@ -970,7 +977,7 @@ static NSArray<NSURL *> *AMAuthExportAllLocalProjects(NSURL *tempDir, NSError **
         self.networkBusy = NO;
         NSString *token = [data[@"sessionToken"] isKindOfClass:NSString.class] ? data[@"sessionToken"] : nil;
         NSURL *confirmURL = [data[@"confirmUrl"] isKindOfClass:NSString.class] ? [NSURL URLWithString:data[@"confirmUrl"]] : nil;
-        if (error || code != 200 || !token.length || !AMAppUpdateTrustedURL(confirmURL, @"/authorize-device/")) {
+        if (error || code != 200 || !token.length || !AMAuthTrustedURL(confirmURL, @"/authorize-device/")) {
             [gate setBusy:NO status:[data[@"error"] isKindOfClass:NSString.class] ? data[@"error"] : @"暂时无法连接确认服务，请检查网络后重试。"];
             return;
         }
