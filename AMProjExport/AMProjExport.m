@@ -17494,7 +17494,18 @@ static void amproj_forceExitStartupPaywall(BOOL continueAction) {
     UIViewController *presenter = dismissOwner.presentingViewController ?:
         paywall.presentingViewController;
     if (presenter) {
+        amproj_startupPaywallOuter = dismissOwner;
+        amproj_startupPaywallPresenter = presenter;
+        amproj_startupPaywallTailSuppressionUntil = CFAbsoluteTimeGetCurrent() + 15.0;
         [presenter dismissViewControllerAnimated:NO completion:nil];
+        amproj_verifyManualStartupExit(paywall, source);
+        return;
+    }
+
+    UINavigationController *navigation = paywall.navigationController;
+    if (navigation.topViewController == paywall && navigation.viewControllers.count > 1) {
+        amproj_startupPaywallTailSuppressionUntil = CFAbsoluteTimeGetCurrent() + 15.0;
+        [navigation popViewControllerAnimated:NO];
         amproj_verifyManualStartupExit(paywall, source);
         return;
     }
@@ -17649,17 +17660,23 @@ static void amproj_runStartupPaywallRescue(NSUInteger generation,
     UIWindow *window = nil;
     UIViewController *paywall = amproj_visibleStartupPaywall(&window);
     if (paywall && paywall.viewIfLoaded.window) {
-        NSUInteger changes = amproj_revealStartupPaywallControls(
-            paywall.viewIfLoaded, 0);
-        amproj_showStartupPaywallFallbackButton(@"startup_page_stalled");
-        if (attempt == 0 || attempt % 10 == 0) {
-            amproj_startupPaywallEvent(@"manual_controls_visible", @{
-                @"attempt": @(attempt),
-                @"controller": NSStringFromClass(paywall.class) ?: @"",
-                @"native_controls_revealed": @(changes),
-                @"window": NSStringFromClass(window.class) ?: @"",
-                @"failure": @""
-            });
+        if (amproj_runtimeIsBuild865() && attempt < 3) {
+            amproj_startupPaywallTailSuppressionUntil =
+                CFAbsoluteTimeGetCurrent() + 15.0;
+            amproj_forceExitStartupPaywall(YES);
+        } else {
+            NSUInteger changes = amproj_revealStartupPaywallControls(
+                paywall.viewIfLoaded, 0);
+            amproj_showStartupPaywallFallbackButton(@"startup_page_stalled");
+            if (attempt == 0 || attempt % 10 == 0) {
+                amproj_startupPaywallEvent(@"manual_controls_visible", @{
+                    @"attempt": @(attempt),
+                    @"controller": NSStringFromClass(paywall.class) ?: @"",
+                    @"native_controls_revealed": @(changes),
+                    @"window": NSStringFromClass(window.class) ?: @"",
+                    @"failure": @""
+                });
+            }
         }
     } else if (amproj_startupPaywallFallbackButton.superview ||
                amproj_startupPaywallCloseButton.superview) {
@@ -17934,6 +17951,126 @@ amproj_startupPaywallPresentationDecision(UIViewController *presenter,
         return AMProjStartupPresentationDecisionSuppress;
     }
     return AMProjStartupPresentationDecisionPass;
+}
+
+static BOOL amproj_containsStartupPaywallController(
+    UIViewController *controller, NSUInteger depth) {
+    if (!controller || depth > 4) return NO;
+    NSString *className = NSStringFromClass(controller.class) ?: @"";
+    if (amproj_isStartupPaywallClassName(className)) return YES;
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        for (UIViewController *vc in ((UINavigationController *)controller).viewControllers) {
+            if (amproj_containsStartupPaywallController(vc, depth + 1)) return YES;
+        }
+    }
+    for (UIViewController *child in controller.childViewControllers) {
+        if (amproj_containsStartupPaywallController(child, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL amproj_handle865StartupPaywallPresentation(
+    id selfObj, SEL _cmd, UIViewController *controller,
+    void (^completion)(void)) {
+    if (![NSThread isMainThread] || !controller ||
+        ![selfObj isKindOfClass:UIViewController.class]) {
+        return NO;
+    }
+    NSString *controllerName = NSStringFromClass(controller.class) ?: @"";
+    if (!amproj_containsStartupPaywallController(controller, 0)) {
+        return NO;
+    }
+    UIViewController *presenter = (UIViewController *)selfObj;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL mainVisible = NO;
+    BOOL paywallVisible = NO;
+    amproj_startupPaywallSnapshot(&mainVisible, &paywallVisible, nil, nil);
+    BOOL inTailWindow = amproj_startupPaywallTailSuppressionUntil > 0 &&
+        now < amproj_startupPaywallTailSuppressionUntil;
+    BOOL startupActive = !mainVisible ||
+        amproj_startupPaywallState != AMProjStartupPaywallStateMainVisible;
+    if (!startupActive && !inTailWindow) {
+        return NO;
+    }
+
+    BOOL isRetryOrChild =
+        [controllerName containsString:@"CloudCardsTiersPaywallView"] ||
+        inTailWindow ||
+        (amproj_startupPaywallState == AMProjStartupPaywallStatePresentationSeen ||
+         amproj_startupPaywallState == AMProjStartupPaywallStateOuterPresented ||
+         amproj_startupPaywallState == AMProjStartupPaywallStateDismissRequested ||
+         amproj_startupPaywallState == AMProjStartupPaywallStateVerifying);
+    if (isRetryOrChild) {
+        amproj_startupPaywallSuppressedRetryOuter = controller;
+        amproj_startupPaywallTailSuppressionUntil = now + 15.0;
+        amproj_startupPaywallEvent(@"865_retry_suppressed", @{
+            @"presenter": NSStringFromClass(presenter.class) ?: @"",
+            @"controller": controllerName,
+            @"failure": @""
+        });
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+        return YES;
+    }
+
+    // First startup presentation of PaywallLoadingScreenView on Build 865:
+    // establish it invisibly (no animation, alpha 0) so IntroFlow's state
+    // machine receives a valid presentation lifecycle, then immediately
+    // dismiss it and suppress any immediate SwiftUI retry so the app enters
+    // the home screen directly with zero spinning screen.
+    amproj_startupPaywallState = AMProjStartupPaywallStatePresentationSeen;
+    amproj_startupPaywallStartedAt = now;
+    amproj_startupPaywallDismissFailures = 0;
+    amproj_startupPaywallDismissInFlight = NO;
+    amproj_startupPaywallOuterPresentedRecorded = NO;
+    amproj_startupPaywallDismissSequence = 0;
+    NSUInteger generation = ++amproj_startupPaywallGeneration;
+    amproj_startupPaywallOuter = controller;
+    amproj_startupPaywallPresenter = presenter;
+    amproj_startupPaywallSuppressedRetryOuter = nil;
+    amproj_startupPaywallTailSuppressionUntil = now + 15.0;
+    @try {
+        controller.view.alpha = 0.0;
+    } @catch (__unused NSException *exception) {
+    }
+    amproj_startupPaywallEvent(@"865_outer_auto_skip", @{
+        @"presenter": NSStringFromClass(presenter.class) ?: @"",
+        @"controller": controllerName,
+        @"failure": @""
+    });
+    __weak UIViewController *weakOuter = controller;
+    __weak UIViewController *weakPresenter = presenter;
+    void (^originalCompletion)(void) = [completion copy];
+    void (^trackedCompletion)(void) = ^{
+        UIViewController *outer = weakOuter;
+        UIViewController *pres = weakPresenter;
+        amproj_markStartupPaywallOuterPresented(outer, @"865_completion");
+        if (originalCompletion) originalCompletion();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            amproj_startupPaywallTailSuppressionUntil = CFAbsoluteTimeGetCurrent() + 15.0;
+            if (pres && outer && outer.presentingViewController) {
+                [pres dismissViewControllerAnimated:NO completion:^{
+                    amproj_removeStartupPaywallFallbackButton();
+                    BOOL mv = NO, pv = NO;
+                    amproj_startupPaywallSnapshot(&mv, &pv, nil, nil);
+                    if (mv && !pv) {
+                        amproj_markStartupMainVisible(@"865_dismissed", 0);
+                        amproj_startupPaywallTailSuppressionUntil =
+                            CFAbsoluteTimeGetCurrent() + 15.0;
+                    } else {
+                        amproj_reconcileStartupPaywall(generation, @"865_dismissed");
+                    }
+                }];
+            } else {
+                amproj_reconcileStartupPaywall(generation, @"865_completion");
+            }
+        });
+    };
+    orig_presentVC(selfObj, _cmd, controller, NO, trackedCompletion);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        amproj_reconcileStartupPaywall(generation, @"865_probe");
+    });
+    return YES;
 }
 
 static NSString* amproj_projectTitleRecursive(UIViewController *controller, NSUInteger depth,
@@ -19465,6 +19602,10 @@ static void hooked_presentVC(id self, SEL _cmd, UIViewController *controller,
                     @"reason": exception.reason ?: @""
                 });
             }
+        }
+        if (amproj_handle865StartupPaywallPresentation(
+                self, _cmd, controller, completion)) {
+            return;
         }
         amproj_log865LegacyPathDisabled(@"presentation_interception");
         orig_presentVC(self, _cmd, controller, animated, completion);
