@@ -62,7 +62,7 @@ async function prepareUpdateIpa({ inputPath, workDir, job, config, targetBundleI
   const { entry, info } = await ipaMetadata(inputPath);
   const release = info.AMProjReleaseCode;
   const channel = info.AMProjReleaseChannel === 'stable' ? 'production' : info.AMProjReleaseChannel;
-  if (!Number.isSafeInteger(release) || release < 176) return { inputPath, token: null, deviceAuth: null };
+  if (!Number.isSafeInteger(release) || release < 176) return { inputPath, token: null };
   if (channel !== job.channel || !job.profile_team_id) throw new Error('更新包渠道或签名身份不匹配');
   const origin = new URL(config.publicBaseUrl);
   if (origin.protocol !== 'https:' || origin.hostname !== 'am.ayakameow.cn' || origin.port) throw new Error('更新服务地址必须使用正式 HTTPS 域名');
@@ -77,7 +77,7 @@ async function prepareUpdateIpa({ inputPath, workDir, job, config, targetBundleI
   const prepared = path.join(workDir, 'update-source.ipa');
   fs.copyFileSync(inputPath, prepared);
   await run('zip', ['-q', prepared, entry.path], { cwd: workDir, timeout: 60000, windowsHide: true });
-  return { inputPath: prepared, token, deviceAuth: deviceAuth || null };
+  return deviceAuth ? { inputPath: prepared, token, deviceAuth } : { inputPath: prepared, token };
 }
 
 function registerAppUpdates(app, services) {
