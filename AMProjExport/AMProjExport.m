@@ -30,6 +30,7 @@
 #import <objc/message.h>
 #import <os/log.h>
 #import "AMProjCrashReporter.h"
+#import "AMEditorPerformance.h"
 #if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 #import "AMProjBetaDiagnostics.h"
 #endif
@@ -16326,11 +16327,50 @@ static void amproj_dismissIPAFireWelcomeIfPresented(
                                                                completion:nil];
 }
 
+static BOOL amproj_isKnownSafeOverlayWindow(UIWindow *window) {
+    if (!window) return YES;
+    NSString *clsName = NSStringFromClass(window.class) ?: @"";
+    if ([clsName hasPrefix:@"UITextEffectsWindow"] ||
+        [clsName hasPrefix:@"UIRemoteKeyboardWindow"] ||
+        [clsName hasPrefix:@"_UI"] ||
+        [clsName hasPrefix:@"AMPerf"] ||
+        [clsName hasPrefix:@"AMCloud"] ||
+        [clsName hasPrefix:@"AMProj"] ||
+        [clsName hasPrefix:@"AMHome"]) {
+        return YES;
+    }
+    return NO;
+}
+
 static void amproj_suppressIPAFireWelcomeWindows(NSString *source) {
     if (!amproj_runtimeIsBuild865() || !NSThread.isMainThread) return;
     // 窗口显示/隐藏可能同步再次触发窗口 hook，禁止同一轮扫描重入。
     static BOOL scanning = NO;
     if (scanning) return;
+    static NSHashTable<UIWindow *> *verifiedSafeWindows = nil;
+    if (!verifiedSafeWindows) {
+        verifiedSafeWindows = [NSHashTable weakObjectsHashTable];
+    }
+    // 编辑器活跃期间不再执行全局周期扫描，彻底消除播放/拖动时的主线程毛刺。
+    if (AMEditorPerformanceIsEditorActive()) {
+        BOOL hasUnknownOverlay = NO;
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                    if (!w.hidden && w.alpha > 0.01 &&
+                        w.windowLevel > UIWindowLevelNormal &&
+                        !amproj_isKnownSafeOverlayWindow(w) &&
+                        ![verifiedSafeWindows containsObject:w]) {
+                        hasUnknownOverlay = YES;
+                        break;
+                    }
+                }
+                if (hasUnknownOverlay) break;
+            }
+        }
+        if (!hasUnknownOverlay) return;
+    }
     scanning = YES;
 #if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     CFTimeInterval scanStarted = AMProjBetaDiagnosticsBeginSpan();
@@ -16365,6 +16405,10 @@ static void amproj_suppressIPAFireWelcomeWindows(NSString *source) {
         if (window.hidden || window.alpha <= 0.01) continue;
         // 普通应用窗口由呈现入口和已识别类的 hook 处理，不在窗口事件里扫描作品界面。
         if (window.windowLevel <= UIWindowLevelNormal) continue;
+        if (amproj_isKnownSafeOverlayWindow(window) ||
+            [verifiedSafeWindows containsObject:window]) {
+            continue;
+        }
 
         // The Blatant license overlay is fingerprinted by its classes before
         // any text walk: its controllers and views decrypt at runtime and may
@@ -16452,7 +16496,10 @@ static void amproj_suppressIPAFireWelcomeWindows(NSString *source) {
         }
 
         // 上面的整窗遍历已经证明没有文字标记时，不重复扫描所有子树。
-        if (!hasWindowFingerprint) continue;
+        if (!hasWindowFingerprint) {
+            [verifiedSafeWindows addObject:window];
+            continue;
+        }
         UIView *rootView = window.rootViewController.viewIfLoaded;
         UIView *overlay = amproj_IPAFireFindOverlayView(rootView, 0);
         if (window != keyWindow && window.windowLevel > UIWindowLevelNormal &&
@@ -16481,6 +16528,7 @@ static void amproj_suppressIPAFireWelcomeWindows(NSString *source) {
 static void amproj_scheduleIPAFireWelcomeSuppression(NSString *source) {
     if (!amproj_gateDefenseActive) return;
     if (!amproj_runtimeIsBuild865()) return;
+    if (AMEditorPerformanceIsEditorActive()) return;
     NSString *sourceSnapshot = [source copy] ?: @"startup";
     dispatch_async(dispatch_get_main_queue(), ^{
         // 合并窗口通知和 makeKeyAndVisible 产生的同一批延迟探测，不扩增成多批全局扫描。
@@ -18029,7 +18077,11 @@ static BOOL amproj_handle865StartupPaywallPresentation(
     amproj_startupPaywallSuppressedRetryOuter = nil;
     amproj_startupPaywallTailSuppressionUntil = now + 15.0;
     @try {
+        // 使用透明覆盖层 + 隐藏视图：底层页面不会被 UIKit 移出窗口层级，实现肉眼零闪烁跳过。
+        controller.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        controller.view.hidden = YES;
         controller.view.alpha = 0.0;
+        controller.view.backgroundColor = UIColor.clearColor;
     } @catch (__unused NSException *exception) {
     }
     amproj_startupPaywallEvent(@"865_outer_auto_skip", @{
@@ -20101,6 +20153,11 @@ static void hooked_windowMakeKeyAndVisible(UIWindow *window, SEL _cmd) {
         orig_windowMakeKeyAndVisible(window, _cmd);
     }
     if (!window || !amproj_runtimeIsBuild865() || !NSThread.isMainThread) return;
+    // 普通层级主窗口与已知系统/插件窗口不触发重复全局扫描。
+    if (window.windowLevel <= UIWindowLevelNormal ||
+        amproj_isKnownSafeOverlayWindow(window)) {
+        return;
+    }
 
     // makeKeyAndVisible returns before Core Animation commits the next frame.
     // Suppress an already-built welcome hierarchy synchronously so it never
@@ -24032,6 +24089,7 @@ static void AMProjExportInit(void) {
     @autoreleasepool {
         // 崩溃日志最先装：之后任何一步崩了，下次启动都能看到「上次崩溃了」。
         amproj_installCrashReporter();
+        AMEditorPerformanceInstall();
         amproj_installAppAttestCapabilityGuard();
         // The repack's own crack module already auto-skips the intro flow
         // and its subscription step (handleIntroFlowHook* in the main

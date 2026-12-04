@@ -439,7 +439,7 @@ static void AMPerfRemoveEventHook(void) {
             @"cpu_sample_age_ms": @(MAX(0, now - session.lastCPU) * 1000),
             @"main_thread_run_state": @(session.cpuStats.main_valid ? session.cpuStats.main_run_state : 0),
             @"screen_captured": @(atomic_load(&session->screenCaptured))} to:session at:now];
-        if (probe.status != KERN_SUCCESS || probe.resume_status != KERN_SUCCESS || !probe.frame_count || probe.pause_ms > 5 || probe.elapsed_ms > 50) {
+        if (probe.status != KERN_SUCCESS || probe.resume_status != KERN_SUCCESS || !probe.frame_count || probe.pause_ms > 5 || probe.elapsed_ms > 150) {
             session.probeDisabled = YES;
             [self addEvent:@"main_thread.probe_disabled" fields:@{@"reason": @"probe_failed_or_exceeded_budget"} to:session at:AMPerfNow()];
         }

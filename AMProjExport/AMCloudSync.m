@@ -2,6 +2,7 @@
 #import "AMCloudPlugins.h"
 #import "AMDebugTransport.h"
 #import "AMEditorCustomization.h"
+#import "AMEditorPerformance.h"
 #import "AMProjV865ProjectFlow.h"
 #import "AMCloudTabPolicy.h"
 #import "AMClientRelease.h"
@@ -4346,6 +4347,13 @@ static void AMCloudCaptureLayoutProbe(NSString *phase, UIView *header, NSInteger
 #endif
 
 - (void)refreshWindowCloudOverlayVisibility {
+    // 编辑器活跃时不刷新首页云端浮层，避免主线程遍历视图与 CoreGraphics 绘制毛刺。
+    if (AMEditorPerformanceIsEditorActive()) {
+        if (self.embeddedLibrary && !self.embeddedLibrary.hidden) {
+            [self setCloudLibraryVisible:NO];
+        }
+        return;
+    }
     AMClientReleasePresentIfNeeded();
     if (AMCloudUIKitDisabled()) { [self setCloudLibraryVisible:NO]; return; }
     // 后台返回的头像/网络回调不能因找不到活动窗口而拆掉已挂载内容。
