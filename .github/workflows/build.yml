@@ -100,12 +100,11 @@ jobs:
           release_symbols = subprocess.check_output(
               ["nm", "-gU", "AMProjExport/AMProjExport.dylib"], text=True
           )
-          assert "_AMProjBetaDiagnostics" not in release_symbols
-          assert "_AMCloudSubmitPerformanceTicket" not in release_symbols
-          assert "_AMProjThreadProbe" not in release_symbols
-          assert b"AMProjExport.performance.json" not in Path(
-              "AMProjExport/AMProjExport.dylib"
-          ).read_bytes()
+          assert "_AMProjBetaDiagnosticsPresent" in release_symbols
+          assert "_AMProjDiagnosticsSetTemporaryGrant" in release_symbols
+          assert "_AMProjDiagnosticsGrantActive" in release_symbols
+          assert "_AMCloudSubmitPerformanceTicket" in release_symbols
+          assert "_AMProjThreadProbeCapture" in release_symbols
           cloud_dependencies = subprocess.check_output(
               ["otool", "-L", "AMProjExport/AMProjExport.dylib"], text=True
           )

@@ -4,10 +4,11 @@
 
 SDK  = $(shell xcrun --sdk iphoneos --show-sdk-path)
 CC   = $(shell xcrun --sdk iphoneos -f clang)
+RAW_CC = $(shell xcrun --sdk iphoneos -f clang)
 SWIFT_LIBDIR = $(dir $(shell xcrun -f swiftc))../lib/swift/iphoneos
 LEGACY_862 ?= 0
 DIAGNOSTIC_BUILD_ID ?= $(shell git rev-parse --short=12 HEAD)-beta
-RELEASE_CODE ?= 185
+RELEASE_CODE ?= 186
 CLIENT_BUILD_ID ?= $(shell git rev-parse --short=12 HEAD)
 CLIENT_RELEASE_DATE ?= $(shell TZ=Asia/Shanghai date +%Y%m%d)
 CFLAGS = -arch arm64 -dynamiclib -isysroot $(SDK) \
@@ -29,9 +30,9 @@ AMProjExportSource.o: AMProjExportSource.swift
 	xcrun --sdk iphoneos swiftc -target arm64-apple-ios14.0 -sdk $(SDK) \
 		-parse-as-library -O -emit-object -module-name AMProjExportSource $< -o $@
 
-AMProjExport.dylib: AMProjExport.m AMProjArchiveWriter.h AMProjZIPWriter.m AMProjZIPWriter.h AMProjImportArchive.m AMProjImportArchive.h AMProjNativeImportBridge.m AMProjNativeImportBridge.h AMProjNativeImportBridge.S AMProjStabilityContract.S AMProjV865ProjectFlow.m AMProjV865ProjectFlow.h AMDebugTransport.m AMDebugTransport.h AMCloudSync.m AMCloudSync.h AMCloudPlugins.m AMCloudPlugins.h AMEditorCustomization.m AMEditorCustomization.h AMProjCrashReporter.m AMProjCrashReporter.h
+AMProjExport.dylib: AMProjExport.m AMProjArchiveWriter.h AMProjZIPWriter.m AMProjZIPWriter.h AMProjImportArchive.m AMProjImportArchive.h AMProjNativeImportBridge.m AMProjNativeImportBridge.h AMProjNativeImportBridge.S AMProjStabilityContract.S AMProjV865ProjectFlow.m AMProjV865ProjectFlow.h AMDebugTransport.m AMDebugTransport.h AMCloudSync.m AMCloudSync.h AMCloudPlugins.m AMCloudPlugins.h AMEditorCustomization.m AMEditorCustomization.h AMProjCrashReporter.m AMProjCrashReporter.h AMProjBetaDiagnostics.m AMProjBetaDiagnostics.h AMProjPerformancePolicy.h AMProjPerformanceReport.h AMProjThreadProbe.o
 AMProjExport.dylib: AMCloudTabPolicy.h AMClientRelease.m AMClientRelease.h AMClientReleasePolicy.h AMClientPackageIdentity.h AMAppUpdate.m AMAppUpdate.h AMAppUpdatePolicy.h AMDeviceAuthorization.m AMDeviceAuthorization.h AMDeviceAuthorizationKey.m AMDeviceAuthorizationKey.h AMDeviceLeaseVerifier.h
-	$(CC) $(CFLAGS) -DAMPROJ_ENABLE_LEGACY_862=$(LEGACY_862) -DAMPROJ_TELEMETRY=1 -DAMPROJ_CLOUD_SYNC=1 -o $@ AMProjExport.m AMProjExportSource.o AMProjZIPWriter.m AMProjImportArchive.m AMProjNativeImportBridge.m AMProjNativeImportBridge.S AMProjStabilityContract.S AMProjV865ProjectFlow.m AMDebugTransport.m AMCloudSync.m AMClientRelease.m AMAppUpdate.m AMDeviceAuthorization.m AMDeviceAuthorizationKey.m AMCloudPlugins.m AMEditorCustomization.m AMProjCrashReporter.m $(LDLIBS) -framework Security -framework WebKit -install_name @rpath/AMProjExport.dylib
+	$(CC) $(CFLAGS) -DAMPROJ_ENABLE_LEGACY_862=$(LEGACY_862) -DAMPROJ_TELEMETRY=1 -DAMPROJ_CLOUD_SYNC=1 -DAMPROJ_ON_DEMAND_DIAGNOSTICS=1 -o $@ AMProjExport.m AMProjExportSource.o AMProjZIPWriter.m AMProjImportArchive.m AMProjNativeImportBridge.m AMProjNativeImportBridge.S AMProjStabilityContract.S AMProjV865ProjectFlow.m AMDebugTransport.m AMCloudSync.m AMClientRelease.m AMAppUpdate.m AMDeviceAuthorization.m AMDeviceAuthorizationKey.m AMCloudPlugins.m AMEditorCustomization.m AMProjCrashReporter.m AMProjBetaDiagnostics.m AMProjThreadProbe.o $(LDLIBS) -framework Security -framework WebKit -install_name @rpath/AMProjExport.dylib
 	@ls -la $@
 
 AMProjExportOffline.dylib: AMProjExport.m AMProjArchiveWriter.h AMProjZIPWriter.m AMProjZIPWriter.h AMProjImportArchive.m AMProjImportArchive.h AMProjNativeImportBridge.m AMProjNativeImportBridge.h AMProjNativeImportBridge.S AMProjStabilityContract.S AMProjV865ProjectFlow.m AMProjV865ProjectFlow.h AMProjCrashReporter.m AMProjCrashReporter.h
@@ -58,7 +59,7 @@ AMHomeUI.dylib: AMHomeUI.m AMHomeUI.h AMDeviceLeaseVerifier.h
 	@ls -la $@
 
 AMProjThreadProbe.o: AMProjThreadProbe.c AMProjThreadProbe.h
-	$(CC) $(filter-out -dynamiclib -fobjc-arc,$(CFLAGS)) -Wall -Wextra -Werror -c AMProjThreadProbe.c -o $@
+	$(RAW_CC) $(filter-out -dynamiclib -fobjc-arc,$(CFLAGS)) -Wall -Wextra -Werror -c AMProjThreadProbe.c -o $@
 
 AMProjExportBeta.dylib: AMProjExport.dylib AMProjBetaDiagnostics.m AMProjBetaDiagnostics.h AMProjPerformancePolicy.h AMProjPerformanceReport.h AMProjThreadProbe.o AMAppUpdate.m AMAppUpdate.h AMAppUpdatePolicy.h AMDeviceAuthorization.m AMDeviceAuthorization.h AMDeviceAuthorizationKey.m AMDeviceAuthorizationKey.h AMDeviceLeaseVerifier.h
 	$(CC) $(CFLAGS) -DAMPROJ_ENABLE_LEGACY_862=$(LEGACY_862) -DAMPROJ_TELEMETRY=1 -DAMPROJ_CLOUD_SYNC=1 -DAMPROJ_BETA_DIAGNOSTICS=1 -DAMPROJ_DIAGNOSTIC_BUILD_ID='"$(DIAGNOSTIC_BUILD_ID)"' -o $@ AMProjExport.m AMProjExportSource.o AMProjZIPWriter.m AMProjImportArchive.m AMProjNativeImportBridge.m AMProjNativeImportBridge.S AMProjStabilityContract.S AMProjV865ProjectFlow.m AMDebugTransport.m AMCloudSync.m AMClientRelease.m AMAppUpdate.m AMDeviceAuthorization.m AMDeviceAuthorizationKey.m AMCloudPlugins.m AMEditorCustomization.m AMProjCrashReporter.m AMProjBetaDiagnostics.m AMProjThreadProbe.o $(LDLIBS) -framework Security -framework WebKit -install_name @rpath/AMProjExport.dylib

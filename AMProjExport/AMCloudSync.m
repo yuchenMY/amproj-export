@@ -8,7 +8,7 @@
 #import "AMClientPackageIdentity.h"
 #import "AMDeviceAuthorization.h"
 #import "AMDeviceLeaseVerifier.h"
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 #import "AMProjBetaDiagnostics.h"
 #import "AMProjPerformancePolicy.h"
 #endif
@@ -2083,7 +2083,7 @@ static void AMCloudAttachProjectsInControllerTree(UIViewController *controller,
 }
 
 static void AMCloudAttachVisibleProjectsControllers(void) {
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     CFTimeInterval diagnosticsStarted = AMProjBetaDiagnosticsBeginSpan();
 #endif
     NSMutableSet<NSValue *> *visited = [NSMutableSet set];
@@ -2096,7 +2096,7 @@ static void AMCloudAttachVisibleProjectsControllers(void) {
             }
         }
     }
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     AMProjBetaDiagnosticsEndSpan(@"plugin.cloud_attach", diagnosticsStarted);
 #endif
 }
@@ -2314,10 +2314,22 @@ static NSString *AMCloudBackupTabStyleScript(void) {
         return;
     }
     NSDictionary *body = message.body;
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
+    if ([body[@"type"] isEqualToString:@"diagGrant"] &&
+        [self.webView.URL.path isEqualToString:@"/me.html"]) {
+        NSDictionary *grant = [body[@"diagGrant"] isKindOfClass:NSDictionary.class]
+            ? body[@"diagGrant"] : nil;
+        BOOL enabled = [grant[@"enabled"] respondsToSelector:@selector(boolValue)]
+            ? [grant[@"enabled"] boolValue] : NO;
+        double remaining = [grant[@"remainingSeconds"] respondsToSelector:@selector(doubleValue)]
+            ? [grant[@"remainingSeconds"] doubleValue] : 0;
+        AMProjDiagnosticsSetTemporaryGrant(enabled, remaining);
+        return;
+    }
     if ([body[@"type"] isEqualToString:@"diagnostics"] &&
         [self.webView.URL.path isEqualToString:@"/me.html"] &&
-        AMProjBetaDiagnosticsAvailable()) {
+        AMProjBetaDiagnosticsAvailable() &&
+        AMProjDiagnosticsGrantActive()) {
         AMProjBetaDiagnosticsPresent(self);
         return;
     }
@@ -5931,7 +5943,7 @@ void AMCloudSubmitCrashTicket(NSString *title, NSString *summary, NSString *logP
     }] resume];
 }
 
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 void AMCloudSubmitPerformanceTicket(NSString *captureID, NSData *report,
     void (^completion)(BOOL ok, NSString *ticketID, NSString *message)) {
     if (!NSThread.isMainThread) {
@@ -5973,6 +5985,7 @@ void AMCloudSubmitPerformanceTicket(NSString *captureID, NSData *report,
         if (!request) { finish(NO, ticketID, requestError.localizedDescription); return; }
         request.timeoutInterval = 60;
         [request setValue:@"text/plain; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+        [request setValue:@"perf" forHTTPHeaderField:@"X-AM-Diagnostics-Mode"];
         [request setValue:[NSString stringWithFormat:@"cat-performance-%@.txt", captureID]
             forHTTPHeaderField:@"X-AM-Attach-Filename"];
         [[client.session uploadTaskWithRequest:request fromData:report
@@ -5995,16 +6008,32 @@ void AMCloudSubmitPerformanceTicket(NSString *captureID, NSData *report,
         }] resume];
     };
     if (existingID.length) { attach(existingID); return; }
-    [client performMethod:@"POST" path:@"/support/tickets"
-        body:@{@"category": @"bug", @"title": @"猫鹤AM Beta 卡顿诊断",
+#if AMPROJ_BETA_DIAGNOSTICS
+    NSString *ticketTitle = @"猫鹤AM Beta 卡顿诊断";
+#else
+    NSString *ticketTitle = @"猫鹤AM 操作与卡顿诊断";
+#endif
+    NSError *ticketReqError = nil;
+    NSMutableURLRequest *ticketReq = [client requestMethod:@"POST" path:@"/support/tickets"
+        body:@{@"category": @"bug", @"title": ticketTitle,
             @"content": [NSString stringWithFormat:@"用户主动采集并确认上传。采集编号：%@。设备、性能与脱敏操作记录见附件。", captureID]}
-        authenticated:YES completion:^(id data, NSError *error) {
-            if (error) { finish(NO, nil, error.localizedDescription); return; }
-            id ticket = [data[@"ticket"] isKindOfClass:NSDictionary.class] ? data[@"ticket"][@"id"] : nil;
+        authenticated:YES error:&ticketReqError];
+    if (!ticketReq) { finish(NO, nil, ticketReqError.localizedDescription ?: @"创建诊断工单失败"); return; }
+    [ticketReq setValue:@"perf" forHTTPHeaderField:@"X-AM-Diagnostics-Mode"];
+    [[client.session dataTaskWithRequest:ticketReq
+        completionHandler:^(NSData *data, NSURLResponse *raw, NSError *networkError) {
+        NSHTTPURLResponse *response = [raw isKindOfClass:NSHTTPURLResponse.class] ? (id)raw : nil;
+        NSError *error = networkError;
+        NSDictionary *payload = error ? nil : AMCloudEnvelope(data, response, &error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (response.statusCode == 401) AMCloudInvalidateTokenForRequest(ticketReq);
+            if (!payload) { finish(NO, nil, error.localizedDescription ?: @"创建诊断工单失败"); return; }
+            id ticket = [payload[@"ticket"] isKindOfClass:NSDictionary.class] ? payload[@"ticket"][@"id"] : nil;
             NSString *ticketID = [ticket isKindOfClass:NSNumber.class] ? [ticket stringValue] :
                 ([ticket isKindOfClass:NSString.class] ? ticket : nil);
             attach(ticketID);
-        }];
+        });
+    }] resume];
 }
 #endif
 

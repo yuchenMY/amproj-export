@@ -30,7 +30,7 @@
 #import <objc/message.h>
 #import <os/log.h>
 #import "AMProjCrashReporter.h"
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 #import "AMProjBetaDiagnostics.h"
 #endif
 #import <zlib.h>
@@ -16332,7 +16332,7 @@ static void amproj_suppressIPAFireWelcomeWindows(NSString *source) {
     static BOOL scanning = NO;
     if (scanning) return;
     scanning = YES;
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     CFTimeInterval scanStarted = AMProjBetaDiagnosticsBeginSpan();
 #endif
     @try {
@@ -16472,7 +16472,7 @@ static void amproj_suppressIPAFireWelcomeWindows(NSString *source) {
     }
     } @finally {
         scanning = NO;
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
         AMProjBetaDiagnosticsEndSpan(@"plugin.welcome_scan", scanStarted);
 #endif
     }
@@ -18155,7 +18155,7 @@ static void hooked_shareNCOnTapExport(id self, SEL _cmd, id sender) {
 static void hooked_navigationPush(id self, SEL _cmd,
                                   UIViewController *viewController,
                                   BOOL animated) {
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     AMProjBetaDiagnosticsNote(@"page.push", NSStringFromClass(viewController.class) ?: @"?");
 #endif
 #if AMPROJ_CLOUD_SYNC
@@ -19161,7 +19161,7 @@ static void hooked_presentVC(id self, SEL _cmd, UIViewController *controller,
     }
     // 崩溃面包屑：留下「崩之前最后几个页面」这条线。环形缓冲 4KB，代价可忽略。
     AMProjCrashNote(@"present %@", NSStringFromClass(controller.class) ?: @"?");
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     AMProjBetaDiagnosticsNote(@"page.present", NSStringFromClass(controller.class) ?: @"?");
 #endif
     // 法务同意弹窗：

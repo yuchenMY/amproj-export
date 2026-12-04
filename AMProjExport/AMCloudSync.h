@@ -37,7 +37,7 @@ FOUNDATION_EXPORT void AMCloudSyncShowAccountLoginFrom(
 FOUNDATION_EXPORT void AMCloudSubmitCrashTicket(
     NSString *title, NSString *summary, NSString *logPath,
     void (^ _Nullable completion)(BOOL ok, NSString * _Nullable message));
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 /// 上传用户确认过的性能日志，复用工单 API；回调在主线程，返回真实工单号。
 /// 同一采集在当前登录会话内重试时复用已创建工单，不把令牌写入日志。
 FOUNDATION_EXPORT void AMCloudSubmitPerformanceTicket(

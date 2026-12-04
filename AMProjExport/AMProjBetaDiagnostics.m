@@ -11,15 +11,22 @@
 #import <string.h>
 #import <sys/utsname.h>
 
-#if !AMPROJ_BETA_DIAGNOSTICS
-#error This source belongs exclusively to the Beta target.
+#if !AMPROJ_BETA_DIAGNOSTICS && !AMPROJ_ON_DEMAND_DIAGNOSTICS
+#error This source requires AMPROJ_BETA_DIAGNOSTICS or AMPROJ_ON_DEMAND_DIAGNOSTICS.
 #endif
 #ifndef AMPROJ_DIAGNOSTIC_BUILD_ID
+#if AMPROJ_BETA_DIAGNOSTICS
 #define AMPROJ_DIAGNOSTIC_BUILD_ID "local-beta"
+#elif defined(AMPROJ_CLIENT_BUILD_ID)
+#define AMPROJ_DIAGNOSTIC_BUILD_ID AMPROJ_CLIENT_BUILD_ID
+#else
+#define AMPROJ_DIAGNOSTIC_BUILD_ID "stable"
+#endif
 #endif
 
 static NSString *const AMPerfChanged = @"AMProjBetaDiagnosticsChanged";
 static atomic_bool AMPerfRecording = false;
+static _Atomic double AMPerfGrantDeadline = 0;
 static NSString *const AMPerfPaths[] = {@"native.editor_layout", @"plugin.editor_customization", @"plugin.cloud_attach", @"ui.send_event", @"plugin.welcome_scan"};
 #define AMPERF_PATH_COUNT (sizeof(AMPerfPaths) / sizeof(AMPerfPaths[0]))
 static CFTimeInterval AMPerfNow(void) { return CACurrentMediaTime(); }
@@ -281,6 +288,11 @@ static void AMPerfRemoveEventHook(void) {
 }
 - (void)start {
     if (!AMProjBetaDiagnosticsAvailable() || self.session || self.uploading || self.pending) return;
+    if (!AMProjDiagnosticsGrantActive()) {
+        self.message = @"临时操作诊断授权已到期自动关闭，如需继续请联系管理员重新开启。";
+        [self changed];
+        return;
+    }
     self.ticketID = nil; self.message = nil;
     AMPerfSession *session = [AMPerfSession new];
     session.started = AMPerfNow(); session.captureID = NSUUID.UUID.UUIDString;
@@ -566,6 +578,11 @@ static void AMPerfRemoveEventHook(void) {
 }
 - (void)upload {
     if (self.uploading || !self.pending || self.session) return;
+    if (!AMProjDiagnosticsGrantActive()) {
+        self.message = @"临时操作诊断授权已到期关闭，无法上传；请联系管理员重新开启。";
+        [self changed];
+        return;
+    }
     NSData *data = self.pending;
     NSDictionary *report = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     NSString *captureID = report[@"capture_id"];
@@ -630,9 +647,15 @@ static UILabel *AMPerfLabel(CGFloat size, UIFontWeight weight) {
     self.primary.enabled = !recorder.uploading && !(recorder.session && !atomic_load(&AMPerfRecording));
     self.secondary.hidden = self.menu || recorder.uploading;
     if (self.menu) {
+#if AMPROJ_BETA_DIAGNOSTICS
         self.title = @"测试与诊断"; self.headline.text = @"卡顿诊断";
         self.body.text = @"复现操作，帮助定位卡顿。\n\n仅 Beta 测试版提供。";
         [self.primary setTitle:@"打开卡顿诊断" forState:UIControlStateNormal]; return;
+#else
+        self.title = @"操作与卡顿诊断"; self.headline.text = @"操作与卡顿诊断";
+        self.body.text = @"复现问题操作，记录性能与脱敏操作轨迹并上传给管理员排查。\n\n由管理员临时开启，到期自动关闭。";
+        [self.primary setTitle:@"打开操作诊断" forState:UIControlStateNormal]; return;
+#endif
     }
     self.title = @"卡顿诊断";
     if (recorder.ticketID.length) {
@@ -716,6 +739,22 @@ BOOL AMProjBetaDiagnosticsAvailable(void) {
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
     return [info[@"CFBundleVersion"] isEqual:@"865"] && [info[@"CFBundleShortVersionString"] isEqual:@"6.2.58"];
 }
+void AMProjDiagnosticsSetTemporaryGrant(BOOL enabled, double remainingSeconds) {
+    if (!enabled || remainingSeconds <= 0) {
+        atomic_store(&AMPerfGrantDeadline, 0);
+        return;
+    }
+    double capped = remainingSeconds > 86400.0 ? 86400.0 : remainingSeconds;
+    atomic_store(&AMPerfGrantDeadline, AMPerfNow() + capped);
+}
+BOOL AMProjDiagnosticsGrantActive(void) {
+#if AMPROJ_BETA_DIAGNOSTICS
+    return YES;
+#else
+    double deadline = atomic_load(&AMPerfGrantDeadline);
+    return deadline > 0 && AMPerfNow() < deadline;
+#endif
+}
 NSString *AMProjBetaDiagnosticsAccountScript(void) {
     return @"(function(){if(location.protocol!=='https:'||location.hostname!=='am.meowcr.cn'||"
         "(location.port&&location.port!=='443')||location.pathname!=='/me.html'){return;}"
@@ -731,7 +770,7 @@ NSString *AMProjBetaDiagnosticsAccountScript(void) {
         "if(h){h.postMessage({type:'diagnostics'});}};logout.parentElement.before(entry);})();";
 }
 void AMProjBetaDiagnosticsPresent(UIViewController *presenter) {
-    if (!NSThread.isMainThread || !AMProjBetaDiagnosticsAvailable() || !presenter) return;
+    if (!NSThread.isMainThread || !AMProjBetaDiagnosticsAvailable() || !AMProjDiagnosticsGrantActive() || !presenter) return;
     AMPerfController *controller = [AMPerfController new]; controller.menu = YES;
     if (presenter.navigationController) [presenter.navigationController pushViewController:controller animated:YES];
     else {

@@ -1,6 +1,6 @@
 #import "AMEditorCustomization.h"
 #import "AMCloudSync.h"
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 #import "AMProjBetaDiagnostics.h"
 #endif
 
@@ -339,18 +339,18 @@ static void AMEditorCustomizeProjectEditController(id controller) {
 }
 
 static void AMEditorProjectEditLayout(id self, SEL selector) {
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     CFTimeInterval nativeStarted = AMProjBetaDiagnosticsBeginSpan();
 #endif
     if (AMEditorOriginalProjectEditLayout) {
         AMEditorOriginalProjectEditLayout(self, selector);
     }
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     AMProjBetaDiagnosticsEndSpan(@"native.editor_layout", nativeStarted);
     CFTimeInterval customizeStarted = AMProjBetaDiagnosticsBeginSpan();
 #endif
     AMEditorCustomizeProjectEditController(self);
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
     AMProjBetaDiagnosticsEndSpan(@"plugin.editor_customization", customizeStarted);
 #endif
 }

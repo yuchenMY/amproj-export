@@ -1,11 +1,15 @@
-// 猫鹤 AM · Beta 性能诊断。正式目标不链接本模块。
+// 猫鹤 AM · 操作与卡顿性能诊断。Beta 常开，正式版由管理员按用户限时开启。
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-#if AMPROJ_BETA_DIAGNOSTICS
+#if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
 NS_ASSUME_NONNULL_BEGIN
 /// 仅支持已验证的 6.2.58 / 865；不通过包名猜测 Beta 身份。
 FOUNDATION_EXPORT BOOL AMProjBetaDiagnosticsAvailable(void);
+/// 同步服务端返回的限时诊断授权（正式版默认关闭，到期自动失效；Beta 版常开）。
+FOUNDATION_EXPORT void AMProjDiagnosticsSetTemporaryGrant(BOOL enabled, double remainingSeconds);
+/// 当前是否允许打开、录制与上传操作与卡顿诊断。
+FOUNDATION_EXPORT BOOL AMProjDiagnosticsGrantActive(void);
 /// 为受信账户页增加 Beta 入口，不修改线上通用页面。
 FOUNDATION_EXPORT NSString *AMProjBetaDiagnosticsAccountScript(void);
 /// 在主线程打开测试与诊断页。
