@@ -58,23 +58,26 @@ async function ipaMetadata(filePath) {
   return { entry, info };
 }
 
-async function prepareUpdateIpa({ inputPath, workDir, job, config, targetBundleId }) {
+async function prepareUpdateIpa({ inputPath, workDir, job, config, targetBundleId, deviceAuth = null }) {
   const { entry, info } = await ipaMetadata(inputPath);
   const release = info.AMProjReleaseCode;
   const channel = info.AMProjReleaseChannel === 'stable' ? 'production' : info.AMProjReleaseChannel;
-  if (!Number.isSafeInteger(release) || release < 176) return { inputPath, token: null };
+  if (!Number.isSafeInteger(release) || release < 176) return { inputPath, token: null, deviceAuth: null };
   if (channel !== job.channel || !job.profile_team_id) throw new Error('更新包渠道或签名身份不匹配');
   const origin = new URL(config.publicBaseUrl);
   if (origin.protocol !== 'https:' || origin.hostname !== 'am.ayakameow.cn' || origin.port) throw new Error('更新服务地址必须使用正式 HTTPS 域名');
   const token = capabilityStore(config.encryptionKey).issue({ deviceId: Number(job.device_id), channel, bundleId: targetBundleId, teamId: job.profile_team_id, release });
   info.AMAppUpdate = { token, bundleId: targetBundleId, channel, release };
+  if (deviceAuth && typeof deviceAuth === 'object') {
+    info.AMDeviceAuth = deviceAuth;
+  }
   const filePath = path.join(workDir, ...entry.path.split('/'));
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, require('plist').build(info), { mode: 0o600 });
   const prepared = path.join(workDir, 'update-source.ipa');
   fs.copyFileSync(inputPath, prepared);
   await run('zip', ['-q', prepared, entry.path], { cwd: workDir, timeout: 60000, windowsHide: true });
-  return { inputPath: prepared, token };
+  return { inputPath: prepared, token, deviceAuth: deviceAuth || null };
 }
 
 function registerAppUpdates(app, services) {

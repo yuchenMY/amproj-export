@@ -52,6 +52,8 @@
 #if AMPROJ_CLOUD_SYNC
 #import "AMCloudSync.h"
 #import "AMClientRelease.h"
+#import "AMDeviceAuthorization.h"
+#import "AMDeviceLeaseVerifier.h"
 #endif
 
 static NSString *const kAMProjPluginVersion = @"44";
@@ -18270,6 +18272,9 @@ static void amproj_applyMemberFlags(NSDictionary *flags) {
 }
 
 static void amproj_writeEmbeddedMemberStateIfAbsent(void) {
+#if AMPROJ_CLOUD_SYNC
+    if (!AMDeviceAuthorizationIsAuthorized()) return;
+#endif
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if ([defaults objectForKey:@"is_member"] != nil) return;
     NSDictionary *state = @{
@@ -18345,6 +18350,9 @@ static CFAbsoluteTime amproj_lastMemberFlagSync = 0;
 
 static void amproj_syncMemberFlags(NSString *source) {
     if (!NSThread.isMainThread) return;
+#if AMPROJ_CLOUD_SYNC
+    if (!AMDeviceAuthorizationIsAuthorized()) return;
+#endif
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - amproj_lastMemberFlagSync < 300.0) return;
     amproj_lastMemberFlagSync = now;
@@ -23918,6 +23926,19 @@ static void AMProjExportInit(void) {
 #endif
         NSLog(@"%@", kAMProjCloudStabilityContract);
         amproj_installCrackWelcomeSuppressors();
+#if AMPROJ_CLOUD_SYNC
+        AMDeviceAuthorizationInstall();
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:AMDeviceAuthorizationStateDidChangeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+            if (AMDeviceAuthorizationIsAuthorized()) {
+                amproj_writeEmbeddedMemberStateIfAbsent();
+                amproj_syncMemberFlags(@"device_auth_unlocked");
+            }
+        }];
+#endif
         // Member state: embedded defaults for fresh installs, then the
         // cloud user system's member_flags.json controls the entitlements
         // (the user edits that file server-side; devices follow).

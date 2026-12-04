@@ -3,7 +3,7 @@ name: Build protected release dylibs
 on:
   push:
     branches: ['codex/dylib-protection-*']
-    paths: ['protection/**', 'AMProjExport/AMDeviceAuthorizationKey.*', 'server_patches/in_app_update/**', '.github/workflows/protect-dylibs.yml']
+    paths: ['protection/**', 'AMProjExport/AMDeviceAuthorization*.*', 'AMProjExport/AMDeviceLeaseVerifier.h', 'AMProjExport/AMHomeUI.m', 'AMProjExport/AMCloudSync.m', 'AMProjExport/AMProjExport.m', 'AMProjExport/Makefile', 'server_patches/in_app_update/**', '.github/workflows/protect-dylibs.yml']
   workflow_dispatch:
 
 permissions:
@@ -19,11 +19,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m pip install pycryptodome==3.23.0
-      - name: Compile the iOS device authorization helper
+      - name: Compile the iOS device authorization modules
         run: |
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
-            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc -fblocks \
+            -isysroot "$SDK" -fobjc-arc -fblocks \
             -Wall -Wextra -Werror -c AMProjExport/AMDeviceAuthorizationKey.m -o /tmp/AMDeviceAuthorizationKey.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
+            -isysroot "$SDK" -fobjc-arc -fblocks \
+            -Wall -Wextra -Werror -c AMProjExport/AMDeviceAuthorization.m -o /tmp/AMDeviceAuthorization.o
       - name: Test device authorization and website update contracts
         working-directory: server_patches/in_app_update
         run: |

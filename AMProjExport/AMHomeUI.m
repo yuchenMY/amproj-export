@@ -1,4 +1,5 @@
 #import "AMHomeUI.h"
+#import "AMDeviceLeaseVerifier.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -1860,6 +1861,9 @@ static void AMHomeUIScheduleAvatarRefreshes(void) {
 }
 
 static void AMHomeUIActivateSafely(void) {
+    if (!AMDeviceLeaseVerifyStoredCached(NO)) {
+        return;
+    }
     @try {
         AMHomeUIInstallSettingsDrawerTrim();
         AMHomeUIScheduleAttachAttempts();
@@ -2458,6 +2462,14 @@ void AMHomeUIInstall(void) {
                 AMHomeUIScheduleAvatarRefreshes();
             }];
         }
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:AMDeviceAuthorizationStateDidChangeNotification
+                        object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *notification) {
+            if (AMDeviceLeaseVerifyStoredCached(YES)) {
+                AMHomeUIScheduleActivation(0.15);
+            }
+        }];
         // 动态加载时应用通常已经激活，显式执行首次挂载。
         AMHomeUIScheduleActivation(0.35);
     });

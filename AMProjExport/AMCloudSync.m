@@ -6,6 +6,8 @@
 #import "AMCloudTabPolicy.h"
 #import "AMClientRelease.h"
 #import "AMClientPackageIdentity.h"
+#import "AMDeviceAuthorization.h"
+#import "AMDeviceLeaseVerifier.h"
 #if AMPROJ_BETA_DIAGNOSTICS
 #import "AMProjBetaDiagnostics.h"
 #import "AMProjPerformancePolicy.h"
@@ -2530,6 +2532,9 @@ extern NSNotificationName const AMCloudLibraryDidChangeNotification;
         [NSNotificationCenter.defaultCenter
             addObserver:self selector:@selector(handleHomeAccountNotification:)
                    name:AMHomeUIShowAccountNotification object:nil];
+        [NSNotificationCenter.defaultCenter
+            addObserver:self selector:@selector(handleDeviceAuthorizationChanged:)
+                   name:AMDeviceAuthorizationStateDidChangeNotification object:nil];
         self.pluginSyncTimer = [NSTimer scheduledTimerWithTimeInterval:60.0
             target:self selector:@selector(pluginSyncTimerFired:)
             userInfo:nil repeats:YES];
@@ -2858,11 +2863,21 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
     });
 }
 
+- (void)handleDeviceAuthorizationChanged:(NSNotification *)note {
+    (void)note;
+    if (AMDeviceAuthorizationIsAuthorized()) {
+        [self syncPluginsNow:@"device_auth_unlocked"];
+    }
+}
+
 - (void)syncPluginsNow:(NSString *)reason {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self syncPluginsNow:reason];
         });
+        return;
+    }
+    if (!AMDeviceAuthorizationIsAuthorized()) {
         return;
     }
     // 每轮同步（含回前台）都补一次下载提示：启动早期没有窗口时提示建不
@@ -4563,6 +4578,10 @@ static void AMCloudCaptureLayoutProbe(NSString *phase, UIView *header, NSInteger
 }
 
 - (void)presentCloudBackupManagerFrom:(UIViewController *)presenter {
+    if (!AMDeviceAuthorizationIsAuthorized()) {
+        AMDeviceAuthorizationPresentGateIfNeeded();
+        return;
+    }
     UIViewController *top = AMCloudTopController(presenter) ?: presenter;
     if (!top) return;
     AMCloudAccountWebViewController *backup = [AMCloudAccountWebViewController new];
