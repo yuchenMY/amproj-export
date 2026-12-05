@@ -178,25 +178,34 @@ static void AMPerfRunLoop(CFRunLoopObserverRef observer, CFRunLoopActivity activ
 @end
 
 static UIViewController *AMPerfTopController(void) {
+    UIWindow *targetWindow = nil;
+    UIWindow *fallbackWindow = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] ||
-            scene.activationState != UISceneActivationStateForegroundActive) continue;
+            scene.activationState == UISceneActivationStateUnattached ||
+            scene.activationState == UISceneActivationStateBackground) continue;
         for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (!window.isKeyWindow || [window isKindOfClass:AMPerfHUDWindow.class]) continue;
-            UIViewController *top = window.rootViewController;
-            for (NSUInteger depth = 0; top && depth < 24; depth++) {
-                UIViewController *next = top.presentedViewController;
-                if (!next && [top isKindOfClass:UINavigationController.class])
-                    next = ((UINavigationController *)top).visibleViewController;
-                if (!next && [top isKindOfClass:UITabBarController.class])
-                    next = ((UITabBarController *)top).selectedViewController;
-                if (!next || next == top) break;
-                top = next;
+            if (!window.rootViewController || window.hidden || window.alpha <= 0.01 ||
+                [window isKindOfClass:AMPerfHUDWindow.class]) continue;
+            if (window.isKeyWindow) {
+                targetWindow = window;
+                break;
             }
-            return top;
+            if (!fallbackWindow && window.windowLevel <= UIWindowLevelNormal) {
+                fallbackWindow = window;
+            }
         }
+        if (targetWindow) break;
     }
-    return nil;
+    UIWindow *win = targetWindow ?: fallbackWindow;
+    UIViewController *top = win.rootViewController;
+    for (NSUInteger depth = 0; top && depth < 24; depth++) {
+        UIViewController *next = top.presentedViewController;
+        if (next && next.isBeingDismissed) break;
+        if (!next) break;
+        top = next;
+    }
+    return top;
 }
 
 // 触摸 hook 仅采集中安装。若其他模块后来接管同一方法，不破坏其 hook 链。
@@ -489,7 +498,12 @@ static void AMPerfRemoveEventHook(void) {
             [self.hudButton setTitle:@"诊断已结束 · 查看" forState:UIControlStateNormal];
             if (!data) self.message = @"日志整理失败，请重新诊断。";
             [self changed];
-            if ([reason isEqualToString:@"user"]) [self showReport];
+            if ([reason isEqualToString:@"user"] || [reason isEqualToString:@"timeout"]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    [self showReport];
+                });
+            }
         });
     });
 }
@@ -545,7 +559,7 @@ static void AMPerfRemoveEventHook(void) {
     if (!scene) return;
     AMPerfHUDWindow *window = [[AMPerfHUDWindow alloc] initWithWindowScene:scene];
     window.frame = scene.coordinateSpace.bounds; window.backgroundColor = UIColor.clearColor;
-    window.windowLevel = UIWindowLevelNormal + 1;
+    window.windowLevel = UIWindowLevelStatusBar - 1;
     UIViewController *root = [UIViewController new]; root.view.backgroundColor = UIColor.clearColor;
     window.rootViewController = root;
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -570,7 +584,12 @@ static void AMPerfRemoveEventHook(void) {
 }
 - (void)showReport {
     UIViewController *top = AMPerfTopController();
-    if (!top || [top isKindOfClass:AMPerfController.class]) return;
+    if (!top) return;
+    if ([top isKindOfClass:AMPerfController.class]) return;
+    if ([top isKindOfClass:UINavigationController.class] &&
+        [((UINavigationController *)top).topViewController isKindOfClass:AMPerfController.class]) {
+        return;
+    }
     AMPerfController *controller = [AMPerfController new];
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:controller];
     navigation.modalPresentationStyle = UIModalPresentationPageSheet;

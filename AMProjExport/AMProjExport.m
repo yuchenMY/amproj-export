@@ -19511,6 +19511,14 @@ static void hooked_presentVC(id self, SEL _cmd, UIViewController *controller,
             (UIViewController *)self, controller);
     }
     if (accountReplacement) {
+        if (AMEditorPerformanceIsEditorActive()) {
+            // 编辑器打开工程时 AM 原生偶尔会触发一次后台账号弹窗，此时直接静默拦截，绝不闪跳用户页。
+            amproj_logCriticalEvent(@"cloud.account.editor_popup_suppressed", @{
+                @"controller": NSStringFromClass(controller.class) ?: @""
+            });
+            if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+            return;
+        }
         amproj_logCriticalEvent(@"cloud.account.native_present_forward", @{
             @"replacement": NSStringFromClass(accountReplacement.class) ?: @""
         });
