@@ -30,6 +30,7 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfSelectedLayerTimeRange",
             "cancelAllCGImageGeneration",
             "finishCancelledRequest",
+            "preComp.renderScale = 1.0f;",
             "AMTimelineCacheBarView",
         ):
             self.assertIn(token, PERF_SRC)
