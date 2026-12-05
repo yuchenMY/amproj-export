@@ -1737,14 +1737,18 @@ static void test_audit_07_single_slot_no_lost_wakeup(void) {
 
 int main(void) {
     @autoreleasepool {
-        test_audit_05_safe_hook_no_base_pollution();
-        test_audit_01_partial_invalidation_rejects_late_stale_commit();
-        test_audit_02_in_flight_fence_protects_shared_instruction();
-        test_audit_04_background_blocks_delayed_prerender_and_stale_encode();
-        test_audit_06_external_pause_and_bounded_stall_retries();
-        test_audit_01c_cross_project_ownership_isolation();
-        test_audit_07_single_slot_no_lost_wakeup();
-        printf("ALL 7 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n");
+        gFrameCache = [NSMutableDictionary dictionary];
+        gEncodeQueue = dispatch_queue_create("com.amproj.audit.encode", DISPATCH_QUEUE_SERIAL);
+        gPreRenderQueue = dispatch_queue_create("com.amproj.audit.prerender", DISPATCH_QUEUE_SERIAL);
+
+        test_audit_05_safe_hook_no_base_pollution(); fflush(stdout);
+        test_audit_01_partial_invalidation_rejects_late_stale_commit(); fflush(stdout);
+        test_audit_02_in_flight_fence_protects_shared_instruction(); fflush(stdout);
+        test_audit_04_background_blocks_delayed_prerender_and_stale_encode(); fflush(stdout);
+        test_audit_06_external_pause_and_bounded_stall_retries(); fflush(stdout);
+        test_audit_01c_cross_project_ownership_isolation(); fflush(stdout);
+        test_audit_07_single_slot_no_lost_wakeup(); fflush(stdout);
+        printf("ALL 7 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }
@@ -1874,8 +1878,13 @@ def run_macos_objc_behavior_suite() -> None:
             ],
             check=True,
         )
-        res1 = subprocess.run([str(perf_test_exe)], check=True, text=True, capture_output=True, timeout=30)
-        print(res1.stdout.strip())
+        res1 = subprocess.run([str(perf_test_exe)], text=True, capture_output=True, timeout=30)
+        if res1.stdout:
+            print(res1.stdout.strip(), flush=True)
+        if res1.returncode != 0:
+            if res1.stderr:
+                print(res1.stderr.strip(), file=sys.stderr, flush=True)
+            raise subprocess.CalledProcessError(res1.returncode, res1.args, output=res1.stdout, stderr=res1.stderr)
 
         crash_test_src = tmp_path / "audit_crash_reporter_test.m"
         crash_test_exe = tmp_path / "audit_crash_reporter_test.exe"
