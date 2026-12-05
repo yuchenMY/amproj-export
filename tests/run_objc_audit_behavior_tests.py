@@ -3376,17 +3376,24 @@ static void test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(void) {
     uint64_t bgRecBefore2B = atomic_load(&gStatBgRebuildResumed);
     AuditMockPlayerItem *it2B = makeItem(@"/tmp/v14_bg2b.mp4");
     dispatch_queue_t otherQ = dispatch_queue_create("com.amproj.audit.v14.other", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t otherSem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:it2B];
         [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:^(BOOL finished) {
             (void)finished;
-            // Different thread issues external seek while gBgRebuildInOrigCompletion is active!
-            dispatch_sync(otherQ, ^{
+            pthread_t origThread = pthread_self();
+            __block BOOL ranOnDifferentThread = NO;
+            // Use dispatch_async (not dispatch_sync, which libdispatch executes inline on caller thread!)
+            dispatch_async(otherQ, ^{
+                ranOnDifferentThread = !pthread_equal(pthread_self(), origThread);
                 [player seekToTime:CMTimeMakeWithSeconds(3.95, 600)
                    toleranceBefore:kCMTimeZero
                     toleranceAfter:kCMTimeZero];
+                dispatch_semaphore_signal(otherSem);
             });
+            assert(dispatch_semaphore_wait(otherSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+            assert(ranOnDifferentThread == YES);
         }];
         dispatch_semaphore_signal(sem);
     });
