@@ -2627,6 +2627,18 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
     }
 
     BOOL sessionJustBound = (gLiveBoundSessionID != sessionID);
+    BOOL playerChanged = (player != nil && gLivePlayer != player);
+    BOOL itemChanged = (gLivePlayerItem != item);
+    BOOL sameAlreadyBound = (!sessionJustBound && !playerChanged && !itemChanged &&
+                             vc != nil && gOrigVideoComp == vc &&
+                             gOrigInstruction == vc.instructions.firstObject &&
+                             !gDraftModeActive && !gPendingRestoreFull &&
+                             ((CACurrentMediaTime() - gLastExplicitEditAt) >= 0.75));
+    if (sameAlreadyBound && !isInternal) {
+        os_unfair_lock_unlock(&gLiveStateLock);
+        return;
+    }
+
     gLiveBoundSessionID = sessionID;
     if (player) gLivePlayer = player;
     if (!item) {
