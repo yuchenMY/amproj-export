@@ -514,35 +514,178 @@ NSAttributedStringKey const NSParagraphStyleAttributeName = @"NSParagraphStyle";
 
 AVF_SHIM = r'''
 #pragma once
-#import_next <AVFoundation/AVFoundation.h>
+#import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
 
-@interface AVVideoComposition (AuditMacOSRenderScale)
-@property (nonatomic, readonly) float renderScale;
+extern NSNotificationName const AVPlayerItemPlaybackStalledNotification;
+extern NSNotificationName const AVPlayerItemDidPlayToEndTimeNotification;
+
+@protocol AVVideoCompositionInstruction <NSObject>
+@property (nonatomic, readonly) CMTimeRange timeRange;
+@property (nonatomic, readonly) BOOL enablePostProcessing;
+@property (nonatomic, readonly) BOOL containsTweening;
+@property (nonatomic, readonly, nullable) NSArray<NSValue *> *requiredSourceTrackIDs;
+@property (nonatomic, readonly) CMPersistentTrackID passthroughTrackID;
 @end
 
-@interface AVMutableVideoComposition (AuditMacOSRenderScale)
+@interface AVAsset : NSObject
+@property (nonatomic, readonly) CMTime duration;
+@end
+
+@interface AVURLAsset : AVAsset
++ (instancetype)URLAssetWithURL:(NSURL *)URL options:(nullable NSDictionary *)options;
+@end
+
+@interface AVVideoComposition : NSObject <NSMutableCopying>
+@property (nonatomic, assign) CMTime frameDuration;
+@property (nonatomic, assign) CGSize renderSize;
 @property (nonatomic, assign) float renderScale;
+@property (nonatomic, copy) NSArray<id<AVVideoCompositionInstruction>> *instructions;
+@end
+
+@interface AVMutableVideoComposition : AVVideoComposition
++ (instancetype)videoComposition;
+@end
+
+@interface AVPlayerItem : NSObject
+@property (nonatomic, strong, readonly) AVAsset *asset;
+@property (nonatomic, readonly) CMTime duration;
+@property (nonatomic, copy, nullable) AVVideoComposition *videoComposition;
+@property (nonatomic, assign) NSTimeInterval preferredForwardBufferDuration;
+- (instancetype)initWithAsset:(AVAsset *)asset;
+- (void)cancelPendingSeeks;
+@end
+
+@interface AVPlayer : NSObject
+@property (nonatomic, assign) float rate;
+@property (nonatomic, strong, nullable) AVPlayerItem *currentItem;
+- (void)play;
+- (void)pause;
+- (CMTime)currentTime;
+- (void)replaceCurrentItemWithPlayerItem:(nullable AVPlayerItem *)item;
+- (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)toleranceBefore toleranceAfter:(CMTime)toleranceAfter;
+- (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)toleranceBefore toleranceAfter:(CMTime)toleranceAfter completionHandler:(void (^ _Nullable)(BOOL finished))completionHandler;
+@end
+
+@interface AVPlayerLayer : CALayer
+@property (nonatomic, strong, nullable) AVPlayer *player;
+@end
+
+@interface AVVideoCompositionRenderContext : NSObject
+@property (nonatomic, readonly) CGSize size;
+@property (nonatomic, assign) float renderScale;
+@property (nonatomic, assign) BOOL highQualityRendering;
+@property (nonatomic, strong) AVVideoComposition *videoComposition;
+- (nullable CVPixelBufferRef)newPixelBuffer CF_RETURNS_RETAINED;
+@end
+
+@interface AVAsynchronousVideoCompositionRequest : NSObject
+@property (nonatomic, strong) AVVideoCompositionRenderContext *renderContext;
+@property (nonatomic, assign) CMTime compositionTime;
+@property (nonatomic, strong) id<AVVideoCompositionInstruction> videoCompositionInstruction;
+- (void)finishWithComposedVideoFrame:(CVPixelBufferRef)composedVideoFrame;
+- (void)finishCancelledRequest;
+- (void)finishWithError:(NSError *)error;
+@end
+
+@interface AVAssetImageGenerator : NSObject
+@property (nonatomic, copy, nullable) AVVideoComposition *videoComposition;
+@property (nonatomic, assign) BOOL appliesPreferredTrackTransform;
+@property (nonatomic, assign) CGSize maximumSize;
+@property (nonatomic, assign) CMTime requestedTimeToleranceBefore;
+@property (nonatomic, assign) CMTime requestedTimeToleranceAfter;
+- (instancetype)initWithAsset:(AVAsset *)asset;
+- (nullable CGImageRef)copyCGImageAtTime:(CMTime)requestedTime actualTime:(nullable CMTime *)actualTime error:(NSError * _Nullable * _Nullable)outError CF_RETURNS_RETAINED;
+- (void)cancelAllCGImageGeneration;
+@end
+'''
+
+AVF_IMPL = r'''
+#import <AVFoundation/AVFoundation.h>
+
+NSNotificationName const AVPlayerItemPlaybackStalledNotification = @"AVPlayerItemPlaybackStalledNotification";
+NSNotificationName const AVPlayerItemDidPlayToEndTimeNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
+
+@implementation AVAsset
+- (CMTime)duration { return CMTimeMake(600, 30); }
+@end
+
+@implementation AVURLAsset
++ (instancetype)URLAssetWithURL:(NSURL *)u options:(NSDictionary *)o { (void)u;(void)o; return [[self alloc] init]; }
+@end
+
+@implementation AVVideoComposition
+- (instancetype)init {
+    if ((self = [super init])) {
+        _renderScale = 1.0f;
+        _frameDuration = CMTimeMake(1, 30);
+        _renderSize = CGSizeMake(1920, 1080);
+        _instructions = @[];
+    }
+    return self;
+}
+- (id)mutableCopyWithZone:(NSZone *)zone {
+    (void)zone;
+    AVMutableVideoComposition *c = [[AVMutableVideoComposition alloc] init];
+    c.frameDuration = self.frameDuration;
+    c.renderSize = self.renderSize;
+    c.renderScale = self.renderScale;
+    c.instructions = self.instructions;
+    return c;
+}
+@end
+
+@implementation AVMutableVideoComposition
++ (instancetype)videoComposition { return [[self alloc] init]; }
+@end
+
+@implementation AVPlayerItem
+- (instancetype)initWithAsset:(AVAsset *)a { if ((self = [super init])) { _asset = a; _videoComposition = nil; } return self; }
+- (CMTime)duration { return _asset ? _asset.duration : CMTimeMake(600, 30); }
+- (void)cancelPendingSeeks {}
+@end
+
+@implementation AVPlayer
+- (void)play { self.rate = 1.0f; }
+- (void)pause { self.rate = 0.0f; }
+- (CMTime)currentTime { return CMTimeMake(90, 30); }
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item { self.currentItem = item; }
+- (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta { (void)t;(void)tb;(void)ta; }
+- (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta completionHandler:(void (^)(BOOL))ch { (void)t;(void)tb;(void)ta; if (ch) ch(YES); }
+@end
+
+@implementation AVPlayerLayer @end
+
+@implementation AVVideoCompositionRenderContext
+- (CVPixelBufferRef)newPixelBuffer {
+    CVPixelBufferRef pb = NULL;
+    CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, NULL, &pb);
+    return pb;
+}
+@end
+
+@implementation AVAsynchronousVideoCompositionRequest
+- (void)finishWithComposedVideoFrame:(CVPixelBufferRef)f { (void)f; }
+- (void)finishCancelledRequest {}
+- (void)finishWithError:(NSError *)e { (void)e; }
+@end
+
+@implementation AVAssetImageGenerator
+- (instancetype)initWithAsset:(AVAsset *)a { (void)a; return [super init]; }
+- (CGImageRef)copyCGImageAtTime:(CMTime)t actualTime:(CMTime *)at error:(NSError **)e { (void)t;(void)at;(void)e; return NULL; }
+- (void)cancelAllCGImageGeneration {}
 @end
 '''
 
 EDITOR_PERF_TEST_M = r'''
 #import <assert.h>
+#import <objc/runtime.h>
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import "UIKitShimImpl.inc"
-
-static const void *kMockRenderScaleKey = &kMockRenderScaleKey;
-@implementation AVVideoComposition (AuditMacOSRenderScaleImpl)
-- (float)renderScale {
-    NSNumber *n = objc_getAssociatedObject(self, kMockRenderScaleKey);
-    return n ? n.floatValue : 1.0f;
-}
-@end
-@implementation AVMutableVideoComposition (AuditMacOSRenderScaleImpl)
-- (void)setRenderScale:(float)s {
-    objc_setAssociatedObject(self, kMockRenderScaleKey, @(s), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-@end
+#import "AVFShimImpl.inc"
 
 void AMProjBetaDiagnosticsNote(NSString *event, NSString *detail) { (void)event; (void)detail; }
 
@@ -1011,7 +1154,7 @@ int main(void) {
              "0 AMProjExport.dylib 0x1000\n";
         [realSignal writeToFile:reportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         assert(AMProjCrashReporterHasPendingReport());
-        assert([[AMProjCrashReporterPendingReportText() ?: @"" containsString:@"kind=signal"] ? @"1" : @"0" isEqualToString:@"1"]);
+        assert([AMProjCrashReporterPendingReportText() containsString:@"kind=signal"]);
 
         // Case 3: Real uncaught exception report MUST be preserved!
         NSString *realException =
@@ -1058,6 +1201,7 @@ def run_macos_objc_behavior_suite() -> None:
         (tmp_path / "UIKit" / "UIKit.h").write_text(UIKIT_SHIM, encoding="utf-8")
         (tmp_path / "AVFoundation" / "AVFoundation.h").write_text(AVF_SHIM, encoding="utf-8")
         (tmp_path / "UIKitShimImpl.inc").write_text(UIKIT_IMPL, encoding="utf-8")
+        (tmp_path / "AVFShimImpl.inc").write_text(AVF_IMPL, encoding="utf-8")
 
         perf_test_src = tmp_path / "audit_editor_perf_test.m"
         perf_test_exe = tmp_path / "audit_editor_perf_test.exe"
@@ -1078,7 +1222,6 @@ def run_macos_objc_behavior_suite() -> None:
                 "-framework", "QuartzCore",
                 "-framework", "CoreMedia",
                 "-framework", "CoreVideo",
-                "-framework", "AVFoundation",
                 "-framework", "Accelerate",
                 "-lcompression",
                 "-o", str(perf_test_exe),
