@@ -155,9 +155,12 @@ int main(int argc, const char *argv[]) {
         assert([outXML containsString:expV2]);
         assert([outXML containsString:expImg]);
         assert([outXML containsString:expFont]);
-        assert([outXML containsString:[NSString stringWithFormat:@"sig=\"%@\"", shaV1]]);
-        assert([outXML containsString:[NSString stringWithFormat:@"sig=\"%@\"", shaV2]]);
-        assert([outXML containsString:[NSString stringWithFormat:@"sig=\"%@\"", shaImg1]]);
+        NSString *sigV1 = [NSString stringWithFormat:@"sig=\"%@\"", shaV1];
+        NSString *sigV2 = [NSString stringWithFormat:@"sig=\"%@\"", shaV2];
+        NSString *sigImg1 = [NSString stringWithFormat:@"sig=\"%@\"", shaImg1];
+        assert([outXML containsString:sigV1]);
+        assert([outXML containsString:sigV2]);
+        assert([outXML containsString:sigImg1]);
 
         // 4. 真实写出 .amproj ZIP 并用 AMProjPrepareNativeImport 回环校验完整性
         NSURL *archiveURL = [home URLByAppendingPathComponent:@"out.amproj"];
