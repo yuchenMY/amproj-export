@@ -138,10 +138,21 @@ int main(int argc, const char *argv[]) {
         assert(AMCloudPluginsCurrentState() == nil);
         assert(gMockQuietReauthCalls == 1);
 
-        // --- POSITIVE CASE 3: Silent reauth succeeds while still inside active editor -> restores serving ---
+        // --- POSITIVE CASE 3A: Silent reauth succeeds while in-memory state still present -> restores with 0 disk I/O! ---
         AMCloudAuthzHeartbeatRefresh();
         AMCloudRestorePluginAuthorization();
-        assert(gMockDiskRestoreCalls == 1); // restored because runtime state was nil after lapse!
+        assert(gMockDiskRestoreCalls == 0);
+        assert(AMCloudPluginsIsAuthorizedForServing());
+        assert(AMCloudPluginsCurrentState() != nil);
+
+        // --- POSITIVE CASE 3B: If in-memory state was cleared (cold restore), reauth runs disk restore! ---
+        @synchronized (NSBundle.class) {
+            AMCloudActiveState = nil;
+            AMCloudActiveAuthorizationGeneration = 0;
+        }
+        assert(!AMCloudPluginsIsAuthorizedForServing());
+        AMCloudRestorePluginAuthorization();
+        assert(gMockDiskRestoreCalls == 1);
         assert(AMCloudPluginsIsAuthorizedForServing());
         assert(AMCloudPluginsCurrentState() != nil);
 
