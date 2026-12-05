@@ -94,6 +94,7 @@ static const void *kAMRequestTagAssocKey = &kAMRequestTagAssocKey;
 static const void *kAMRequestIngressTicketKey = &kAMRequestIngressTicketKey;
 static const void *kAMTimelineCacheBarAssocKey = &kAMTimelineCacheBarAssocKey;
 static const void *kAMInstrBaseScaleAssocKey = &kAMInstrBaseScaleAssocKey;
+static const void *kAMObjectOwnerSessionAssocKey = &kAMObjectOwnerSessionAssocKey;
 
 // MARK: - AE 风格时间线缓存进度条（初音绿 #39C5BB）
 
@@ -179,7 +180,8 @@ static _Atomic BOOL gEditingParameter = false;
 static _Atomic BOOL gExportActive = false;
 static _Atomic BOOL gBypassCacheForNextRefresh = false;
 
-// 快筛镜像（权威值由 gCacheLock 内的 gCacheGenerationLocked / gPreRenderCancelTokenLocked 维护）
+// 快筛镜像（权威值由 gCacheLock 内的 gProjectSessionID / gCacheGenerationLocked / gPreRenderCancelTokenLocked 维护）
+static _Atomic uint64_t gProjectSessionIDFast = 1;
 static _Atomic uint64_t gCacheGenerationFast = 1;
 static _Atomic uint64_t gPreRenderCancelTokenFast = 1;
 
@@ -229,7 +231,10 @@ static id gPendingScrubCompositor = nil;
 static SEL gPendingScrubSel = NULL;
 static AVAsynchronousVideoCompositionRequest *gPendingScrubRequest = nil;
 
-// [GEMINI-AUDIT-02] 同一把 gLiveStateLock 互斥的在途清零栅栏 + 切换准入门闩（物理零 TOCTOU 空档）
+// [GEMINI-AUDIT-01 / 02 / 07] 同一把 gLiveStateLock 互斥的会话归属、单槽排队、在途计数栅栏与切换门闩（物理零空档）
+static uint64_t gActiveProjectSessionID = 0;
+static uint64_t gLiveBoundSessionID = 0;
+static int32_t gLiveRendersInFlightLocked = 0;
 static int32_t gInFlightOrigInstrRenders = 0;
 static uint64_t gScaleEpoch = 1;
 static BOOL gScaleTransitionBarrierActive = NO;
@@ -241,6 +246,7 @@ static BOOL gPendingRefreshOnRestore = NO;
 static BOOL gInternalCompSwap = NO;
 static void (*gAuditBeforeFenceLockHook)(void) = NULL;
 static void (*gAuditDuringBarrierHook)(void) = NULL;
+static void (*gAuditBeforeDispatchLockHook)(void) = NULL;
 
 static CFTimeInterval gEditorEnteringAt = 0;
 static CFTimeInterval gLastInteractionAt = 0;
@@ -348,9 +354,60 @@ static void AMEditorPerfRequestRestoreFullResolution(BOOL triggerRefresh);
 static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void);
 static void AMEditorPerfMaybeReportTelemetry(void);
 static void AMEditorPerfFlushPendingScrub(void);
-static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem * _Nullable item);
+static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPlayerItem * _Nullable item, uint64_t sessionID);
 static void AMEditorPerfSafeHook(Class cls, SEL sel, IMP replacement, IMP *origOut);
 static void hooked_AMCompositor_startRequest(id self, SEL _cmd, AVAsynchronousVideoCompositionRequest *request);
+
+// MARK: - [GEMINI-AUDIT-01] 工程会话对象归属印记与视图层级归属校验（杜绝跨工程串味）
+
+static uint64_t AMEditorPerfGetOwnerSession(id _Nullable obj) {
+    if (!obj) return 0;
+    NSNumber *num = objc_getAssociatedObject(obj, kAMObjectOwnerSessionAssocKey);
+    return num ? num.unsignedLongLongValue : 0;
+}
+
+static BOOL AMEditorPerfClaimOwnerSession(id _Nullable obj, uint64_t sessionID) {
+    if (!obj || sessionID == 0) return NO;
+    uint64_t existing = AMEditorPerfGetOwnerSession(obj);
+    if (existing != 0 && existing != sessionID) {
+        return NO;
+    }
+    if (existing == 0) {
+        objc_setAssociatedObject(obj, kAMObjectOwnerSessionAssocKey, @(sessionID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return YES;
+}
+
+static BOOL AMEditorPerfLayerBelongsToActiveEditor(CALayer * _Nullable layer, uint64_t * _Nullable sessionIDOut) {
+    if (!layer || !atomic_load(&gEditorActive)) return NO;
+    os_unfair_lock_lock(&gLiveStateLock);
+    UIViewController *activeVC = gActiveProjectEditVC;
+    uint64_t activeSid = gActiveProjectSessionID;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    if (!activeVC || activeSid == 0) return NO;
+    UIView *rootView = activeVC.viewIfLoaded;
+    if (!rootView) return NO;
+    CALayer *targetRootLayer = rootView.layer;
+
+    CALayer *cur = layer;
+    for (int depth = 0; cur && depth < 32; depth++, cur = cur.superlayer) {
+        if (cur == targetRootLayer) {
+            if (sessionIDOut) *sessionIDOut = activeSid;
+            return YES;
+        }
+        id del = cur.delegate;
+        if ([del isKindOfClass:UIView.class]) {
+            UIView *v = (UIView *)del;
+            for (int vd = 0; v && vd < 32; vd++, v = v.superview) {
+                if (v == rootView) {
+                    if (sessionIDOut) *sessionIDOut = activeSid;
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
 
 // MARK: - 对外状态查询
 
@@ -705,6 +762,7 @@ static void AMEditorPerfEncodeAndStorePixelBuffer(CVPixelBufferRef pixelBuffer,
                                                   float renderCostMS) {
     if (!pixelBuffer || !gEncodeQueue) return;
     if (CVPixelBufferGetPixelFormatType(pixelBuffer) != kCVPixelFormatType_32BGRA) return;
+    if (sessionID != atomic_load(&gProjectSessionIDFast)) return;
     if (generation != atomic_load(&gCacheGenerationFast)) return;
     if (fromPreRender && preRenderToken != atomic_load(&gPreRenderCancelTokenFast)) return;
     if (!atomic_load(&gAppInForeground) || foregroundEpoch != atomic_load(&gAppForegroundEpoch)) return;
@@ -717,7 +775,8 @@ static void AMEditorPerfEncodeAndStorePixelBuffer(CVPixelBufferRef pixelBuffer,
     CVPixelBufferRetain(pixelBuffer);
     dispatch_async(gEncodeQueue, ^{
         @autoreleasepool {
-            if (generation == atomic_load(&gCacheGenerationFast) &&
+            if (sessionID == atomic_load(&gProjectSessionIDFast) &&
+                generation == atomic_load(&gCacheGenerationFast) &&
                 (!fromPreRender || preRenderToken == atomic_load(&gPreRenderCancelTokenFast)) &&
                 foregroundEpoch == atomic_load(&gAppForegroundEpoch) &&
                 atomic_load(&gAppInForeground) &&
@@ -1014,7 +1073,7 @@ static void AMEditorPerfReleaseBarrierAndDrainQueuedScrub(void) {
     os_unfair_lock_lock(&gLiveStateLock);
     gScaleTransitionBarrierActive = NO;
     gInternalCompSwap = NO;
-    if (gPendingScrubRequest && atomic_load(&gActiveLiveRenders) == 0 && gInFlightOrigInstrRenders == 0) {
+    if (gPendingScrubRequest && gLiveRendersInFlightLocked == 0) {
         queuedReq = gPendingScrubRequest;
         queuedComp = gPendingScrubCompositor;
         queuedSel = gPendingScrubSel;
@@ -1048,6 +1107,7 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
     BOOL wantRestore = gPendingRestoreFull;
     BOOL wantDraft = !wantRestore && gPendingEnterDraft;
     AVVideoComposition *snapOrigComp = gOrigVideoComp;
+    uint64_t snapBoundSid = gLiveBoundSessionID;
     os_unfair_lock_unlock(&gLiveStateLock);
 
     if (!wantRestore && !wantDraft) return;
@@ -1057,7 +1117,7 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
 
     AVMutableVideoComposition *preparedDraftComp = nil;
     float preparedTargetScale = 1.0f;
-    if (wantDraft && snapOrigComp) {
+    if (wantDraft && snapOrigComp && snapBoundSid != 0) {
         uint64_t mCnt = atomic_load(&gStatMetalRenderCount);
         double avgMS = mCnt ? ((double)atomic_load(&gStatMetalRenderTotalUS) / (double)mCnt / 1000.0) : 30.0;
         CGSize sz = snapOrigComp.renderSize;
@@ -1067,6 +1127,7 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
             AVMutableVideoComposition *mc = [snapOrigComp mutableCopy];
             if ([mc isKindOfClass:AVMutableVideoComposition.class]) {
                 mc.renderScale = preparedTargetScale;
+                AMEditorPerfClaimOwnerSession(mc, snapBoundSid);
                 preparedDraftComp = mc;
             }
         }
@@ -1141,7 +1202,8 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
     }
 
     gPendingEnterDraft = NO;
-    if (wasDraft || !preparedDraftComp || origComp != snapOrigComp || !player || !item || !origComp ||
+    if (wasDraft || !preparedDraftComp || origComp != snapOrigComp || gLiveBoundSessionID != snapBoundSid ||
+        !player || !item || !origComp ||
         player.rate > 0.01f || !atomic_load(&gEditorActive) || atomic_load(&gExportActive) || !atomic_load(&gAppInForeground)) {
         os_unfair_lock_unlock(&gLiveStateLock);
         return;
@@ -1315,15 +1377,16 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
         }
 
         os_unfair_lock_lock(&gLiveStateLock);
-        if (schedSeq != gPreRenderScheduleSeq) {
+        if (schedSeq != gPreRenderScheduleSeq || gLiveBoundSessionID == 0 || gLiveBoundSessionID != gActiveProjectSessionID) {
             os_unfair_lock_unlock(&gLiveStateLock);
             return;
         }
+        uint64_t boundSid = gLiveBoundSessionID;
         AVPlayer *player = gLivePlayer;
         AVPlayerItem *item = gLivePlayerItem;
         AVVideoComposition *origComp = gOrigVideoComp;
         BOOL isDraft = gDraftModeActive || gPendingEnterDraft || gPendingRestoreFull;
-        int32_t inFlight = gInFlightOrigInstrRenders;
+        int32_t inFlight = gInFlightOrigInstrRenders + gLiveRendersInFlightLocked;
         os_unfair_lock_unlock(&gLiveStateLock);
 
         if (!player || !item || !origComp || isDraft || inFlight > 0) return;
@@ -1349,6 +1412,10 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
         gLastKnownPlayheadSec = curSec;
 
         os_unfair_lock_lock(&gCacheLock);
+        if (gProjectSessionID != boundSid) {
+            os_unfair_lock_unlock(&gCacheLock);
+            return;
+        }
         uint64_t sessionID = gProjectSessionID;
         uint64_t gen = gCacheGenerationLocked;
         uint64_t token = ++gPreRenderCancelTokenLocked;
@@ -1406,6 +1473,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
         AVMutableVideoComposition *preComp = [origComp mutableCopy];
         if (![preComp isKindOfClass:AVMutableVideoComposition.class]) return;
         preComp.renderScale = 1.0f;
+        AMEditorPerfClaimOwnerSession(preComp, sessionID);
 
         AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
         @try {
@@ -1548,50 +1616,74 @@ void AMEditorPerformanceNotifyTouchActive(BOOL active, NSString * _Nullable view
     }
 }
 
-// MARK: - 视图层级发现（绑定 Player / TimelineView / TimeScaleView）
+// MARK: - 视图层级发现（严格按目标工程会话绑定 Player / TimelineView / TimeScaleView）
 
-static void AMEditorPerfDiscoverViewsInHierarchy(UIView *view, NSUInteger depth) {
-    if (!view || depth > 14) return;
+static void AMEditorPerfDiscoverViewsInHierarchy(UIView *view, NSUInteger depth, uint64_t sessionID) {
+    if (!view || depth > 14 || sessionID == 0) return;
     NSString *clsName = NSStringFromClass(view.class) ?: @"";
-    if ([clsName containsString:@"ProjectPreviewView"] &&
-        [view respondsToSelector:@selector(playerLayer)]) {
-        id layer = ((id (*)(id, SEL))objc_msgSend)(view, @selector(playerLayer));
-        if ([layer isKindOfClass:AVPlayerLayer.class]) {
-            AVPlayer *p = ((AVPlayerLayer *)layer).player;
-            if (p) AMEditorPerfBindLiveItem(p, p.currentItem);
+    if ([clsName containsString:@"ProjectPreviewView"]) {
+        AVPlayer *foundPlayer = nil;
+        if ([view respondsToSelector:@selector(playerLayer)]) {
+            id layer = ((id (*)(id, SEL))objc_msgSend)(view, @selector(playerLayer));
+            if ([layer isKindOfClass:AVPlayerLayer.class]) {
+                foundPlayer = ((AVPlayerLayer *)layer).player;
+            }
+        }
+        if (!foundPlayer && [view.layer isKindOfClass:AVPlayerLayer.class]) {
+            foundPlayer = ((AVPlayerLayer *)view.layer).player;
+        }
+        if (!foundPlayer) {
+            for (CALayer *sub in view.layer.sublayers) {
+                if ([sub isKindOfClass:AVPlayerLayer.class] && ((AVPlayerLayer *)sub).player) {
+                    foundPlayer = ((AVPlayerLayer *)sub).player;
+                    break;
+                }
+            }
+        }
+        if (foundPlayer) {
+            AMEditorPerfBindLiveItemForSession(foundPlayer, foundPlayer.currentItem, sessionID);
         }
     } else if ([clsName containsString:@"TimelineView"] &&
                [view isKindOfClass:UICollectionView.class]) {
         os_unfair_lock_lock(&gLiveStateLock);
-        gActiveTimelineView = (UICollectionView *)view;
+        if (gActiveProjectSessionID == sessionID) {
+            gActiveTimelineView = (UICollectionView *)view;
+        }
         os_unfair_lock_unlock(&gLiveStateLock);
     } else if ([clsName containsString:@"TimeScaleView"]) {
         view.layer.drawsAsynchronously = YES;
         os_unfair_lock_lock(&gLiveStateLock);
-        gActiveTimeScaleView = view;
+        if (gActiveProjectSessionID == sessionID) {
+            gActiveTimeScaleView = view;
+        }
         os_unfair_lock_unlock(&gLiveStateLock);
     }
     for (UIView *sub in view.subviews) {
-        AMEditorPerfDiscoverViewsInHierarchy(sub, depth + 1);
+        AMEditorPerfDiscoverViewsInHierarchy(sub, depth + 1, sessionID);
     }
 }
 
-// MARK: - [GEMINI-AUDIT-05] 页面生命周期安全 Hook（严格校验目标子类实例）
+// MARK: - [GEMINI-AUDIT-05 / 01] 页面生命周期安全 Hook（严格校验目标子类实例 + 跨工程彻底解绑隔离）
 
 static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (gClsProjectEditVC && ![self isKindOfClass:gClsProjectEditVC]) {
         if (orig_ProjectEditVC_viewWillAppear) orig_ProjectEditVC_viewWillAppear(self, _cmd, animated);
         return;
     }
-    atomic_store(&gEditorActive, true);
-    atomic_store(&gExportActive, false);
     os_unfair_lock_lock(&gLiveStateLock);
     BOOL isNewProjectVC = (gActiveProjectEditVC != self);
-    gActiveProjectEditVC = (UIViewController *)self;
+    uint64_t expectedSessionID = gActiveProjectSessionID;
     os_unfair_lock_unlock(&gLiveStateLock);
+
     if (isNewProjectVC) {
+        // 先冲刷旧工程单槽、取消旧预渲染并在安全条件下恢复旧指令倍率，随后彻底解绑旧工程全部资源！
+        AMEditorPerfFlushPendingScrub();
+        AMEditorPerfCancelPreRender();
+        AMEditorPerfRequestRestoreFullResolution(NO);
+
         os_unfair_lock_lock(&gCacheLock);
-        gProjectSessionID++;
+        expectedSessionID = ++gProjectSessionID;
+        atomic_store(&gProjectSessionIDFast, expectedSessionID);
         uint64_t ng = ++gCacheGenerationLocked;
         uint64_t nt = ++gPreRenderCancelTokenLocked;
         atomic_store(&gCacheGenerationFast, ng);
@@ -1602,21 +1694,60 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gCacheBytesUsed = 0;
         os_unfair_lock_unlock(&gCacheLock);
         atomic_store(&gStatCacheBarLastCount, 0);
+
+        objc_setAssociatedObject(self, kAMObjectOwnerSessionAssocKey, @(expectedSessionID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        os_unfair_lock_lock(&gLiveStateLock);
+        gActiveProjectEditVC = (UIViewController *)self;
+        gActiveProjectSessionID = expectedSessionID;
+        gLiveBoundSessionID = 0;
+        gLivePlayer = nil;
+        gLivePlayerItem = nil;
+        gOrigVideoComp = nil;
+        gOrigInstruction = nil;
+        gDraftVideoComp = nil;
+        gPreRenderVideoComp = nil;
+        gActiveTimelineView = nil;
+        gActiveTimeScaleView = nil;
+        gDraftModeActive = NO;
+        gActiveScaledFactor = 1.0f;
+        gPendingEnterDraft = NO;
+        gPendingRestoreFull = NO;
+        gPendingRefreshOnRestore = NO;
+        gUserWantsPlaying = NO;
+        gConsecutiveAutoResumes = 0;
+        gLastStallPlayheadSec = -1.0;
+        ++gPreRenderScheduleSeq;
+        ++gDraftRestoreSeq;
+        os_unfair_lock_unlock(&gLiveStateLock);
     }
+
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+
     if (orig_ProjectEditVC_viewWillAppear) orig_ProjectEditVC_viewWillAppear(self, _cmd, animated);
 
-    __weak UIViewController *weakVC = (UIViewController *)self;
+    UIViewController *curVC = (UIViewController *)self;
+    if (curVC.viewIfLoaded && expectedSessionID != 0) {
+        AMEditorPerfDiscoverViewsInHierarchy(curVC.viewIfLoaded, 0, expectedSessionID);
+    }
+
+    __weak UIViewController *weakVC = curVC;
     for (NSNumber *delay in @[@0.04, @0.35, @1.0]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             UIViewController *vc = weakVC;
             if (!vc || !atomic_load(&gEditorActive)) return;
             os_unfair_lock_lock(&gLiveStateLock);
-            BOOL needDiscover = (gLivePlayer == nil || gOrigVideoComp == nil ||
+            BOOL sameActiveOwner = (vc == gActiveProjectEditVC &&
+                                    gActiveProjectSessionID == expectedSessionID &&
+                                    expectedSessionID != 0);
+            BOOL needDiscover = sameActiveOwner &&
+                                (gLivePlayer == nil || gOrigVideoComp == nil ||
                                  gActiveTimelineView == nil || gActiveTimeScaleView == nil);
             os_unfair_lock_unlock(&gLiveStateLock);
             if (needDiscover && vc.viewIfLoaded) {
-                AMEditorPerfDiscoverViewsInHierarchy(vc.viewIfLoaded, 0);
+                AMEditorPerfDiscoverViewsInHierarchy(vc.viewIfLoaded, 0, expectedSessionID);
             }
         });
     }
@@ -1636,9 +1767,27 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
     }
 
     os_unfair_lock_lock(&gLiveStateLock);
-    BOOL isSame = (gActiveProjectEditVC == nil || gActiveProjectEditVC == self);
-    if (isSame) {
+    BOOL isSame = (gActiveProjectEditVC == self);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    if (!isSame) {
+        return;
+    }
+
+    AMEditorPerfFlushPendingScrub();
+    AMEditorPerfCancelPreRender();
+    AMEditorPerfRequestRestoreFullResolution(NO);
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    if (gActiveProjectEditVC == self) {
         gActiveProjectEditVC = nil;
+        gActiveProjectSessionID = 0;
+        gLiveBoundSessionID = 0;
+        gLivePlayer = nil;
+        gLivePlayerItem = nil;
+        gOrigVideoComp = nil;
+        gOrigInstruction = nil;
+        gDraftVideoComp = nil;
+        gPreRenderVideoComp = nil;
         gActiveTimelineView = nil;
         gActiveTimeScaleView = nil;
         gUserWantsPlaying = NO;
@@ -1646,13 +1795,12 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gLastStallPlayheadSec = -1.0;
         ++gPreRenderScheduleSeq;
         ++gDraftRestoreSeq;
+    } else {
+        isSame = NO;
     }
     os_unfair_lock_unlock(&gLiveStateLock);
 
     if (isSame) {
-        AMEditorPerfFlushPendingScrub();
-        AMEditorPerfCancelPreRender();
-        AMEditorPerfRequestRestoreFullResolution(NO);
         atomic_store(&gEditorActive, false);
         atomic_store(&gInteracting, false);
         atomic_store(&gTimelineFastScrolling, false);
@@ -1704,11 +1852,42 @@ static void hooked_ShareVC_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
     }
 }
 
-// MARK: - 播放器与合成器绑定
+// MARK: - [GEMINI-AUDIT-01] 严格按工程会话所有权绑定播放器与合成器（拒绝旧工程/外部播放器抢绑或重标）
 
-static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem * _Nullable item) {
+static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPlayerItem * _Nullable item, uint64_t sessionID) {
+    if (sessionID == 0 || !atomic_load(&gEditorActive)) return;
+
     os_unfair_lock_lock(&gLiveStateLock);
+    if (gActiveProjectSessionID != sessionID) {
+        os_unfair_lock_unlock(&gLiveStateLock);
+        return;
+    }
+    if (player && !AMEditorPerfClaimOwnerSession(player, sessionID)) {
+        os_unfair_lock_unlock(&gLiveStateLock);
+        return;
+    }
+    if (item && !AMEditorPerfClaimOwnerSession(item, sessionID)) {
+        os_unfair_lock_unlock(&gLiveStateLock);
+        return;
+    }
+
     BOOL isInternal = gInternalCompSwap;
+    AVVideoComposition *vc = item ? item.videoComposition : nil;
+    if (vc && !isInternal && !(vc.renderScale < 0.99f && gDraftVideoComp == vc)) {
+        if (!AMEditorPerfClaimOwnerSession(vc, sessionID)) {
+            os_unfair_lock_unlock(&gLiveStateLock);
+            return;
+        }
+        for (id ins in vc.instructions) {
+            if (!AMEditorPerfClaimOwnerSession(ins, sessionID)) {
+                os_unfair_lock_unlock(&gLiveStateLock);
+                return;
+            }
+        }
+    }
+
+    BOOL sessionJustBound = (gLiveBoundSessionID != sessionID);
+    gLiveBoundSessionID = sessionID;
     if (player) gLivePlayer = player;
     if (!item) {
         os_unfair_lock_unlock(&gLiveStateLock);
@@ -1721,7 +1900,6 @@ static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem *
         }
     } @catch (__unused NSException *ex) {
     }
-    AVVideoComposition *vc = item.videoComposition;
     if (vc && !isInternal) {
         if (vc.renderScale < 0.99f && gDraftVideoComp == vc) {
             os_unfair_lock_unlock(&gLiveStateLock);
@@ -1749,7 +1927,7 @@ static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem *
         CGSize rsz = vc.renderSize;
         os_unfair_lock_unlock(&gLiveStateLock);
 
-        if (compSwitched) {
+        if (compSwitched || sessionJustBound) {
             AMEditorPerfFlushPendingScrub();
         }
         if (firstInstr && vc.renderScale >= 0.99f) {
@@ -1757,6 +1935,10 @@ static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem *
         }
 
         os_unfair_lock_lock(&gCacheLock);
+        if (gProjectSessionID != sessionID) {
+            os_unfair_lock_unlock(&gCacheLock);
+            return;
+        }
         BOOL aspectChanged = NO;
         if (gCachedRenderSize.width > 1 && gCachedRenderSize.height > 1 &&
             rsz.width > 1 && rsz.height > 1) {
@@ -1770,7 +1952,7 @@ static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem *
         if (dur > 0.05) gCachedDurationSec = dur;
         if (rsz.width > 1 && rsz.height > 1) gCachedRenderSize = rsz;
         BOOL recentExplicitEdit = (CACurrentMediaTime() - gLastExplicitEditAt) < 0.75;
-        BOOL shouldClear = (aspectChanged || durChanged || recentExplicitEdit);
+        BOOL shouldClear = (sessionJustBound || aspectChanged || durChanged || recentExplicitEdit);
         uint64_t clearedCount = 0;
         if (shouldClear) {
             uint64_t ng = ++gCacheGenerationLocked;
@@ -1801,20 +1983,27 @@ static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem *
 
 static void hooked_AVPlayerLayer_setPlayer(id self, SEL _cmd, AVPlayer *player) {
     if (orig_AVPlayerLayer_setPlayer) orig_AVPlayerLayer_setPlayer(self, _cmd, player);
-    if (!player) return;
-    NSString *clsName = NSStringFromClass([self class]) ?: @"";
-    if ([clsName containsString:@"NoAnimationPlayerLayer"] || atomic_load(&gEditorActive)) {
-        AMEditorPerfBindLiveItem(player, player.currentItem);
+    if (!player || ![self isKindOfClass:CALayer.class]) return;
+    uint64_t verifiedSessionID = 0;
+    // 严格要求 AVPlayerLayer 位于当前活跃 ProjectEditVC.viewIfLoaded 子树内，杜绝旧工程或外部图层抢绑！
+    if (AMEditorPerfLayerBelongsToActiveEditor((CALayer *)self, &verifiedSessionID) && verifiedSessionID != 0) {
+        AMEditorPerfBindLiveItemForSession(player, player.currentItem, verifiedSessionID);
     }
 }
 
 static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
     if (orig_AVPlayer_replaceItem) orig_AVPlayer_replaceItem(self, _cmd, item);
+    if (!item) return;
     os_unfair_lock_lock(&gLiveStateLock);
-    BOOL isLive = (gLivePlayer == self || (gLivePlayer == nil && atomic_load(&gEditorActive)));
+    BOOL isLive = (gLivePlayer != nil &&
+                   gLivePlayer == self &&
+                   gLiveBoundSessionID != 0 &&
+                   gLiveBoundSessionID == gActiveProjectSessionID &&
+                   AMEditorPerfGetOwnerSession(self) == gActiveProjectSessionID);
+    uint64_t sid = isLive ? gLiveBoundSessionID : 0;
     os_unfair_lock_unlock(&gLiveStateLock);
-    if (isLive && item) {
-        AMEditorPerfBindLiveItem((AVPlayer *)self, item);
+    if (isLive && sid != 0) {
+        AMEditorPerfBindLiveItemForSession((AVPlayer *)self, item, sid);
     }
 }
 
@@ -1995,20 +2184,31 @@ static void hooked_AVPlayer_seekTolComp(id self, SEL _cmd, CMTime time, CMTime t
 
 static void hooked_AVPlayerItem_setVideoComp(id self, SEL _cmd, AVVideoComposition *comp) {
     if (orig_AVPlayerItem_setVideoComp) orig_AVPlayerItem_setVideoComp(self, _cmd, comp);
+    if (!comp) return;
     os_unfair_lock_lock(&gLiveStateLock);
     BOOL isInternal = gInternalCompSwap;
-    BOOL isLive = (gLivePlayerItem == self || (gLivePlayer && gLivePlayer.currentItem == self));
+    BOOL isLive = (!isInternal &&
+                   gLiveBoundSessionID != 0 &&
+                   gLiveBoundSessionID == gActiveProjectSessionID &&
+                   (gLivePlayerItem == self || (gLivePlayer && gLivePlayer.currentItem == self)) &&
+                   AMEditorPerfGetOwnerSession(self) == gActiveProjectSessionID);
     AVPlayer *player = gLivePlayer;
+    uint64_t sid = isLive ? gLiveBoundSessionID : 0;
     os_unfair_lock_unlock(&gLiveStateLock);
-    if (isLive && !isInternal && comp) {
-        AMEditorPerfBindLiveItem(player, (AVPlayerItem *)self);
+    if (isLive && sid != 0) {
+        AMEditorPerfBindLiveItemForSession(player, (AVPlayerItem *)self, sid);
     }
 }
 
 // MARK: - TimelineView 拖动 & TimeScaleView 异步光栅化节流 & 缩略图预取节流
 
 static void AMEditorPerfHandleTimelineScrollMotion(UIScrollView *scrollView, CGFloat newX) {
-    if ([scrollView isKindOfClass:UICollectionView.class]) {
+    if (!AMEditorPerfLayerBelongsToActiveEditor(scrollView.layer, NULL)) {
+        os_unfair_lock_lock(&gLiveStateLock);
+        BOOL matchesBound = (gActiveTimelineView != nil && gActiveTimelineView == scrollView);
+        os_unfair_lock_unlock(&gLiveStateLock);
+        if (!matchesBound) return;
+    } else if ([scrollView isKindOfClass:UICollectionView.class]) {
         os_unfair_lock_lock(&gLiveStateLock);
         gActiveTimelineView = (UICollectionView *)scrollView;
         os_unfair_lock_unlock(&gLiveStateLock);
@@ -2305,58 +2505,92 @@ static void AMEditorPerfDispatchRequestToNative(id compositor, SEL sel,
                                                 BOOL isDraftReq,
                                                 BOOL isPreRenderReq,
                                                 BOOL tracksOrigInstr) {
-    // [GEMINI-AUDIT-02] 与倍率写入处于同一把 gLiveStateLock 互斥协议：
-    // 若主线程正在执行倍率/合成器切换门闩（gScaleTransitionBarrierActive），关闭原生准入，排入单槽等待门闩结束！
-    AVAsynchronousVideoCompositionRequest *superseded = nil;
-    os_unfair_lock_lock(&gLiveStateLock);
-    if (tracksOrigInstr && gScaleTransitionBarrierActive) {
-        if (!isPreRenderReq) {
-            superseded = gPendingScrubRequest;
-            gPendingScrubRequest = request;
-            gPendingScrubCompositor = compositor;
-            gPendingScrubSel = sel;
-        }
-        os_unfair_lock_unlock(&gLiveStateLock);
-        if (isPreRenderReq) {
-            if (orig_AVRequest_finishCancel) {
-                orig_AVRequest_finishCancel(request, @selector(finishCancelledRequest));
-            } else {
-                [request finishCancelledRequest];
-            }
-        } else if (superseded && superseded != request) {
-            atomic_fetch_add(&gStatCancelledScrub, 1);
-            if (orig_AVRequest_finishCancel) {
-                orig_AVRequest_finishCancel(superseded, @selector(finishCancelledRequest));
-            } else {
-                [superseded finishCancelledRequest];
-            }
-        }
-        return;
+    // 允许行为测试在获取 gLiveStateLock 前强制交错门闩关闭或最后一帧完成事件，验证 [GEMINI-AUDIT-07] 零挂死！
+    if (gAuditBeforeDispatchLockHook) {
+        gAuditBeforeDispatchLockHook();
     }
 
-    if (tracksOrigInstr) {
-        gInFlightOrigInstrRenders++;
-    }
-    uint64_t scEpoch = gScaleEpoch;
-    os_unfair_lock_unlock(&gLiveStateLock);
-
-    // [GEMINI-AUDIT-01] 严格沿用请求首次接收时固定的不可升级出生票据 ingress，排队重放绝不升级 generation！
+    // 预分配请求标签（锁内零堆分配，且沿用首次接收时固定的不可升级出生票据 ingress）
     AMPreviewRequestTag *tag = [[AMPreviewRequestTag alloc] init];
     tag.sessionID = ingress.sessionID;
     tag.frameIndex = frameIndex;
     tag.generation = ingress.generation;
     tag.preRenderToken = ingress.preRenderToken;
     tag.foregroundEpoch = ingress.foregroundEpoch;
-    tag.scaleEpoch = scEpoch;
     tag.startedAt = CACurrentMediaTime();
     tag.isDraft = isDraftReq;
     tag.isPreRender = isPreRenderReq;
     tag.tracksOrigInstr = tracksOrigInstr;
 
+    // [GEMINI-AUDIT-02 / 07] 准入判断、单槽入队与在途登记全部置于同一个 gLiveStateLock 原子临界区：
+    // 消除先锁外读快照再二次加锁入槽导致的失去唤醒空档，同时保证与倍率切换门闩严格互斥！
+    AVAsynchronousVideoCompositionRequest *superseded = nil;
+    BOOL cancelSelf = NO;
+    BOOL parked = NO;
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    BOOL sessionOwned = (gLiveBoundSessionID != 0 &&
+                         gLiveBoundSessionID == ingress.sessionID &&
+                         gActiveProjectSessionID == ingress.sessionID);
+    if (!sessionOwned) {
+        cancelSelf = YES;
+    } else {
+        BOOL holdForBarrier = tracksOrigInstr && gScaleTransitionBarrierActive;
+        BOOL holdForScrub = !isPreRenderReq && atomic_load(&gInteracting) && (gLiveRendersInFlightLocked > 0);
+        if (holdForBarrier || holdForScrub) {
+            if (isPreRenderReq) {
+                cancelSelf = YES;
+            } else {
+                superseded = gPendingScrubRequest;
+                gPendingScrubRequest = request;
+                gPendingScrubCompositor = compositor;
+                gPendingScrubSel = sel;
+                parked = YES;
+            }
+        } else {
+            // 直接准入原生渲染：若单槽内仍残留更早排队的旧请求，立即取代取消，保证帧时间严格单调递增！
+            if (!isPreRenderReq && gPendingScrubRequest && gPendingScrubRequest != request) {
+                superseded = gPendingScrubRequest;
+                gPendingScrubRequest = nil;
+                gPendingScrubCompositor = nil;
+                gPendingScrubSel = NULL;
+            }
+            if (tracksOrigInstr) {
+                gInFlightOrigInstrRenders++;
+            }
+            if (!isPreRenderReq) {
+                gLiveRendersInFlightLocked++;
+                atomic_store(&gActiveLiveRenders, gLiveRendersInFlightLocked);
+            }
+            tag.scaleEpoch = gScaleEpoch;
+        }
+    }
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    if (cancelSelf) {
+        atomic_fetch_add(&gStatCancelledScrub, 1);
+        if (orig_AVRequest_finishCancel) {
+            orig_AVRequest_finishCancel(request, @selector(finishCancelledRequest));
+        } else {
+            [request finishCancelledRequest];
+        }
+        return;
+    }
+    if (superseded && superseded != request) {
+        atomic_fetch_add(&gStatCancelledScrub, 1);
+        if (orig_AVRequest_finishCancel) {
+            orig_AVRequest_finishCancel(superseded, @selector(finishCancelledRequest));
+        } else {
+            [superseded finishCancelledRequest];
+        }
+    }
+    if (parked) {
+        return;
+    }
+
     objc_setAssociatedObject(request, kAMRequestTagAssocKey, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!isPreRenderReq) {
         atomic_fetch_add(&gStatCacheMisses, 1);
-        atomic_fetch_add(&gActiveLiveRenders, 1);
     }
 
     orig_AMCompositor_startRequest(compositor, sel, request);
@@ -2373,8 +2607,19 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
         return;
     }
 
-    // 4 层严格隔离：导出 / 非编辑器 / 后台 / 非预览模式 100% 原生透传
+    AMRequestIngressTicket *existingIngress = objc_getAssociatedObject(request, kAMRequestIngressTicketKey);
+
+    // 4 层严格隔离：导出 / 非编辑器 / 后台 / 非预览模式 100% 原生透传（但已排队的旧预览单槽重放直接取消，绝不在后台提交 GPU！）
     if (!atomic_load(&gEditorActive) || atomic_load(&gExportActive) || !atomic_load(&gAppInForeground)) {
+        if (existingIngress) {
+            atomic_fetch_add(&gStatCancelledScrub, 1);
+            if (orig_AVRequest_finishCancel) {
+                orig_AVRequest_finishCancel(request, @selector(finishCancelledRequest));
+            } else {
+                [request finishCancelledRequest];
+            }
+            return;
+        }
         orig_AMCompositor_startRequest(self, _cmd, request);
         return;
     }
@@ -2388,6 +2633,10 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
     }
 
     os_unfair_lock_lock(&gLiveStateLock);
+    uint64_t activeSid = gActiveProjectSessionID;
+    uint64_t boundSid = gLiveBoundSessionID;
+    UIViewController *activeVC = gActiveProjectEditVC;
+    AVPlayerItem *liveItem = gLivePlayerItem;
     AVVideoComposition *origComp = gOrigVideoComp;
     id origInstr = gOrigInstruction;
     AVVideoComposition *draftComp = gDraftVideoComp;
@@ -2398,57 +2647,50 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
     uint64_t activePreFg = gActivePreRenderRunFgEpoch;
     os_unfair_lock_unlock(&gLiveStateLock);
 
+    // [GEMINI-AUDIT-01] 严禁无归属盲绑！仅当 liveItem 已由当前工程视图树确认归属（boundSid == activeSid），
+    // 且 liveItem.videoComposition 确实指向 reqComp 时，才补全 origComp 绑定；否则仅异步触发当前 VC 的层级发现。
     if (origComp == nil && !rc.highQualityRendering && reqComp) {
-        os_unfair_lock_lock(&gLiveStateLock);
-        if (gOrigVideoComp == nil) {
-            gOrigVideoComp = reqComp;
-            gOrigInstruction = instr;
-            origComp = reqComp;
-            origInstr = instr;
-        }
-        os_unfair_lock_unlock(&gLiveStateLock);
-        AMEditorPerfPrewarmInstructionBases(reqComp);
-
-        CMTime afd = reqComp.frameDuration;
-        double afps = (CMTIME_IS_VALID(afd) && afd.value > 0 && afd.timescale > 0)
-            ? ((double)afd.timescale / (double)afd.value) : 30.0;
-        if (!isfinite(afps) || afps < 10.0 || afps > 120.0) afps = 30.0;
-        os_unfair_lock_lock(&gCacheLock);
-        gCachedFPS = afps;
-        if (reqComp.renderSize.width > 1 && reqComp.renderSize.height > 1) {
-            gCachedRenderSize = reqComp.renderSize;
-        }
-        os_unfair_lock_unlock(&gCacheLock);
-        dispatch_async(dispatch_get_main_queue(), ^{
+        if (boundSid != 0 && boundSid == activeSid && liveItem != nil && liveItem.videoComposition == reqComp) {
             os_unfair_lock_lock(&gLiveStateLock);
-            UIViewController *vc = gActiveProjectEditVC;
+            if (gOrigVideoComp == nil && gLiveBoundSessionID == activeSid && gLivePlayerItem == liveItem &&
+                AMEditorPerfClaimOwnerSession(reqComp, activeSid) &&
+                AMEditorPerfClaimOwnerSession(instr, activeSid)) {
+                gOrigVideoComp = reqComp;
+                gOrigInstruction = instr;
+                origComp = reqComp;
+                origInstr = instr;
+            }
             os_unfair_lock_unlock(&gLiveStateLock);
-            if (vc && vc.viewIfLoaded) AMEditorPerfDiscoverViewsInHierarchy(vc.viewIfLoaded, 0);
-        });
+            if (origComp == reqComp) {
+                AMEditorPerfPrewarmInstructionBases(reqComp);
+                CMTime afd = reqComp.frameDuration;
+                double afps = (CMTIME_IS_VALID(afd) && afd.value > 0 && afd.timescale > 0)
+                    ? ((double)afd.timescale / (double)afd.value) : 30.0;
+                if (!isfinite(afps) || afps < 10.0 || afps > 120.0) afps = 30.0;
+                os_unfair_lock_lock(&gCacheLock);
+                if (gProjectSessionID == activeSid) {
+                    gCachedFPS = afps;
+                    if (reqComp.renderSize.width > 1 && reqComp.renderSize.height > 1) {
+                        gCachedRenderSize = reqComp.renderSize;
+                    }
+                }
+                os_unfair_lock_unlock(&gCacheLock);
+            }
+        } else if (boundSid == 0 && activeVC != nil && activeSid != 0) {
+            __weak UIViewController *weakActiveVC = activeVC;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *vc = weakActiveVC;
+                if (!vc || !atomic_load(&gEditorActive)) return;
+                os_unfair_lock_lock(&gLiveStateLock);
+                BOOL ok = (vc == gActiveProjectEditVC && gActiveProjectSessionID == activeSid && gLiveBoundSessionID == 0);
+                os_unfair_lock_unlock(&gLiveStateLock);
+                if (ok && vc.viewIfLoaded) {
+                    AMEditorPerfDiscoverViewsInHierarchy(vc.viewIfLoaded, 0, activeSid);
+                }
+            });
+        }
     }
 
-    BOOL sameInstr = (origInstr != nil && instr == origInstr);
-    BOOL isPreRenderReq = ((preComp != nil && reqComp == preComp) ||
-                           (atomic_load(&gPreRenderFrameInFlight) && sameInstr && rc.highQualityRendering));
-    if (!isPreRenderReq && rc.highQualityRendering) {
-        orig_AMCompositor_startRequest(self, _cmd, request);
-        return;
-    }
-
-    BOOL isDraftReq = !isPreRenderReq &&
-        ((draftComp != nil && reqComp == draftComp) ||
-         (draftActive && sameInstr && !rc.highQualityRendering && rc.renderScale < 0.94f));
-    // [GEMINI-AUDIT-01] 严格核验当前活跃 composition/instruction 身份，拒绝旧工程/已替换合成器的游离请求进入缓存管线！
-    BOOL matchesCurrentOrig = (origComp != nil) && (reqComp == origComp || sameInstr);
-    BOOL isLiveOrigReq = !isPreRenderReq && !isDraftReq && !rc.highQualityRendering && matchesCurrentOrig;
-
-    if (!isPreRenderReq && !isDraftReq && !isLiveOrigReq) {
-        orig_AMCompositor_startRequest(self, _cmd, request);
-        return;
-    }
-
-    // 首次接收时绑定不可升级出生票据；若为排队重放请求则强制沿用首次票据，绝不升级 generation！
-    AMRequestIngressTicket *ingress = objc_getAssociatedObject(request, kAMRequestIngressTicketKey);
     os_unfair_lock_lock(&gCacheLock);
     uint64_t curSessionID = gProjectSessionID;
     uint64_t curGen = gCacheGenerationLocked;
@@ -2456,6 +2698,42 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
     os_unfair_lock_unlock(&gCacheLock);
     uint64_t curFg = atomic_load(&gAppForegroundEpoch);
 
+    // 严格核验：1) 当前工程已完成合法绑定且会话一致；2) 请求携带的 composition 与 instruction 均已登记归属当前会话！
+    BOOL sessionReady = (curSessionID != 0 && curSessionID == activeSid && curSessionID == boundSid);
+    BOOL sameInstr = (origInstr != nil && instr == origInstr);
+    BOOL isPreRenderReq = sessionReady &&
+                          ((preComp != nil && reqComp == preComp) ||
+                           (atomic_load(&gPreRenderFrameInFlight) && sameInstr && rc.highQualityRendering));
+    if (!isPreRenderReq && rc.highQualityRendering) {
+        orig_AMCompositor_startRequest(self, _cmd, request);
+        return;
+    }
+
+    BOOL isDraftReq = sessionReady && !isPreRenderReq &&
+        ((draftComp != nil && reqComp == draftComp) ||
+         (draftActive && sameInstr && !rc.highQualityRendering && rc.renderScale < 0.94f));
+    BOOL matchesCurrentOrig = sessionReady && (origComp != nil) && (reqComp == origComp || sameInstr);
+    BOOL isLiveOrigReq = !isPreRenderReq && !isDraftReq && !rc.highQualityRendering && matchesCurrentOrig;
+
+    BOOL compOwnedByCurrent = (reqComp != nil) ? (AMEditorPerfGetOwnerSession(reqComp) == curSessionID) : isPreRenderReq;
+    BOOL instrOwnedByCurrent = (instr != nil) && (AMEditorPerfGetOwnerSession(instr) == curSessionID);
+
+    if ((!isPreRenderReq && !isDraftReq && !isLiveOrigReq) || !compOwnedByCurrent || !instrOwnedByCurrent) {
+        if (existingIngress) {
+            atomic_fetch_add(&gStatCancelledScrub, 1);
+            if (orig_AVRequest_finishCancel) {
+                orig_AVRequest_finishCancel(request, @selector(finishCancelledRequest));
+            } else {
+                [request finishCancelledRequest];
+            }
+            return;
+        }
+        orig_AMCompositor_startRequest(self, _cmd, request);
+        return;
+    }
+
+    // 首次接收时绑定不可升级出生票据；若为排队重放请求则强制沿用首次票据，绝不升级 generation！
+    AMRequestIngressTicket *ingress = existingIngress;
     if (!ingress) {
         ingress = [[AMRequestIngressTicket alloc] init];
         ingress.sessionID = curSessionID;
@@ -2520,29 +2798,7 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
         }
     }
 
-    // 2) 拖动/改参且已有活动渲染或门闩开启：单槽排队，立即取消尚未进入 Metal 的旧排队帧
-    os_unfair_lock_lock(&gLiveStateLock);
-    BOOL barrierHold = gScaleTransitionBarrierActive;
-    os_unfair_lock_unlock(&gLiveStateLock);
-    if (!isPreRenderReq && (barrierHold || (atomic_load(&gInteracting) && atomic_load(&gActiveLiveRenders) > 0))) {
-        AVAsynchronousVideoCompositionRequest *superseded = nil;
-        os_unfair_lock_lock(&gLiveStateLock);
-        superseded = gPendingScrubRequest;
-        gPendingScrubRequest = request;
-        gPendingScrubCompositor = self;
-        gPendingScrubSel = _cmd;
-        os_unfair_lock_unlock(&gLiveStateLock);
-        if (superseded && superseded != request) {
-            atomic_fetch_add(&gStatCancelledScrub, 1);
-            if (orig_AVRequest_finishCancel) {
-                orig_AVRequest_finishCancel(superseded, @selector(finishCancelledRequest));
-            } else {
-                [superseded finishCancelledRequest];
-            }
-        }
-        return;
-    }
-
+    // 2) [GEMINI-AUDIT-07] 统一交由 AMEditorPerfDispatchRequestToNative 在同一个 gLiveStateLock 临界区内完成排队或准入！
     BOOL tracksOrig = sameInstr || matchesCurrentOrig;
     AMEditorPerfDispatchRequestToNative(
         self, _cmd, request, ingress, frameIndex, isDraftReq, isPreRenderReq, tracksOrig);
@@ -2556,8 +2812,6 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
 
     float renderCostMS = 0.0f;
     if (!tag.isPreRender) {
-        int32_t prev = atomic_fetch_sub(&gActiveLiveRenders, 1);
-        if (prev <= 0) atomic_store(&gActiveLiveRenders, 0);
         if (finishedFrame && tag.startedAt > 0) {
             double dtMS = (CACurrentMediaTime() - tag.startedAt) * 1000.0;
             if (dtMS >= 0.0 && dtMS < 10000.0) {
@@ -2571,7 +2825,7 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
         if (dtMS >= 0.0 && dtMS < 10000.0) renderCostMS = (float)dtMS;
     }
 
-    // 递减在途栅栏计数，并校验该帧在途期间是否发生过倍率切换纪元变更
+    // [GEMINI-AUDIT-07] 在同一个 gLiveStateLock 临界区内原子递减在途计数并唤醒单槽排队请求，杜绝失去唤醒！
     AVAsynchronousVideoCompositionRequest *nextReq = nil;
     id nextComp = nil;
     SEL nextSel = NULL;
@@ -2579,15 +2833,20 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
     BOOL scaleEpochUnchanged = NO;
 
     os_unfair_lock_lock(&gLiveStateLock);
+    if (!tag.isPreRender) {
+        gLiveRendersInFlightLocked--;
+        if (gLiveRendersInFlightLocked < 0) gLiveRendersInFlightLocked = 0;
+        atomic_store(&gActiveLiveRenders, gLiveRendersInFlightLocked);
+    }
     if (tag.tracksOrigInstr) {
         gInFlightOrigInstrRenders--;
         if (gInFlightOrigInstrRenders < 0) gInFlightOrigInstrRenders = 0;
     }
     scaleEpochUnchanged = (tag.scaleEpoch == gScaleEpoch) && !gDraftModeActive;
-    if (gInFlightOrigInstrRenders == 0 && (gPendingEnterDraft || gPendingRestoreFull)) {
+    if (gInFlightOrigInstrRenders == 0 && !gScaleTransitionBarrierActive && (gPendingEnterDraft || gPendingRestoreFull)) {
         needFenceTransition = YES;
     }
-    if (!needFenceTransition && gPendingScrubRequest && atomic_load(&gActiveLiveRenders) == 0) {
+    if (!needFenceTransition && !gScaleTransitionBarrierActive && gLiveRendersInFlightLocked == 0 && gPendingScrubRequest) {
         nextReq = gPendingScrubRequest;
         nextComp = gPendingScrubCompositor;
         nextSel = gPendingScrubSel;
@@ -2597,8 +2856,9 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
     }
     os_unfair_lock_unlock(&gLiveStateLock);
 
-    // 仅当该帧为 1.0 倍率高清帧、在途未跨越任何倍率切换纪元、且携带有效生成票据时才允许异步编码入库
+    // 仅当该帧为当前工程会话的 1.0 倍率高清帧、在途未跨越倍率纪元且携带有效生成票据时才异步编码入库
     if (finishedFrame && !tag.isDraft && scaleEpochUnchanged &&
+        tag.sessionID == atomic_load(&gProjectSessionIDFast) &&
         tag.generation == atomic_load(&gCacheGenerationFast) &&
         (!tag.isPreRender || tag.preRenderToken == atomic_load(&gPreRenderCancelTokenFast)) &&
         tag.foregroundEpoch == atomic_load(&gAppForegroundEpoch) &&
@@ -2618,12 +2878,12 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
     if (needFenceTransition) {
         dispatch_async(dispatch_get_main_queue(), ^{
             AMEditorPerfProcessPendingScaleTransitionsOnMain();
-            // 栅栏切换完成后，如仍有排队的最新拖动请求则继续派发
+            // 栅栏切换完成后，如仍有排队的最新拖动请求则在同锁检查下继续派发
             AVAsynchronousVideoCompositionRequest *queuedReq = nil;
             id queuedComp = nil;
             SEL queuedSel = NULL;
             os_unfair_lock_lock(&gLiveStateLock);
-            if (gPendingScrubRequest && atomic_load(&gActiveLiveRenders) == 0) {
+            if (!gScaleTransitionBarrierActive && gLiveRendersInFlightLocked == 0 && gPendingScrubRequest) {
                 queuedReq = gPendingScrubRequest;
                 queuedComp = gPendingScrubCompositor;
                 queuedSel = gPendingScrubSel;

@@ -27,8 +27,11 @@ enum { UIApplicationStateActive, UIApplicationStateBackground };
 @interface UIView : NSObject
 @property(nonatomic, strong) UIView *superview;
 @property(nonatomic) CGRect bounds;
+@property(nonatomic, getter=isHidden) BOOL hidden;
 @end
 @implementation UIView @end
+static BOOL editorActive;
+static BOOL AMEditorPerformanceIsEditorActive(void) { return editorActive; }
 static BOOL allowed = YES;
 static BOOL disabled;
 static UIView *currentHeader;
@@ -155,6 +158,10 @@ int main(void) {
         [manager refreshWindowCloudOverlayVisibility]; assert(!manager.embeddedLibrary);
         selected = 1; [manager refreshWindowCloudOverlayVisibility]; disabled = YES;
         [manager refreshWindowCloudOverlayVisibility]; assert(!manager.embeddedLibrary);
+        disabled = NO; editorActive = YES;
+        manager.embeddedLibrary = [UIView new]; manager.embeddedLibrary.superview = currentHeader;
+        [manager refreshWindowCloudOverlayVisibility]; assert(!manager.embeddedLibrary);
+        editorActive = NO;
         puts("CLOUD_FOREGROUND_RECOVERY_PASS");
     }
 }

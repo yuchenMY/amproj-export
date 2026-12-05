@@ -424,7 +424,8 @@ NSAttributedStringKey const NSParagraphStyleAttributeName = @"NSParagraphStyle";
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super init])) {
         _frame = f; _bounds = CGRectMake(0, 0, f.size.width, f.size.height);
-        _layer = [CALayer layer]; _subviews = [NSMutableArray array];
+        _layer = [CALayer layer]; _layer.delegate = (id<CALayerDelegate>)self;
+        _subviews = [NSMutableArray array];
         _topAnchor = [NSLayoutAnchor new]; _leadingAnchor = [NSLayoutAnchor new];
         _trailingAnchor = [NSLayoutAnchor new]; _bottomAnchor = [NSLayoutAnchor new];
         _heightAnchor = [NSLayoutDimension new];
@@ -432,8 +433,8 @@ NSAttributedStringKey const NSParagraphStyleAttributeName = @"NSParagraphStyle";
     return self;
 }
 - (instancetype)initWithCoder:(NSCoder *)c { (void)c; return [self initWithFrame:CGRectZero]; }
-- (void)addSubview:(UIView *)v { if (!v) return; v.superview = self; [_subviews addObject:v]; }
-- (void)removeFromSuperview { [_superview.subviews removeObject:self]; _superview = nil; }
+- (void)addSubview:(UIView *)v { if (!v) return; v.superview = self; [_subviews addObject:v]; [_layer addSublayer:v.layer]; }
+- (void)removeFromSuperview { [_layer removeFromSuperlayer]; [_superview.subviews removeObject:self]; _superview = nil; }
 - (void)bringSubviewToFront:(UIView *)v { if (v && [_subviews containsObject:v]) { [_subviews removeObject:v]; [_subviews addObject:v]; } }
 - (UIView *)viewWithTag:(NSInteger)tag { for (UIView *s in _subviews) if (s.tag == tag) return s; return nil; }
 - (void)addGestureRecognizer:(UIGestureRecognizer *)g { (void)g; }
@@ -715,6 +716,19 @@ static int gBaseDidDisappearCalls = 0;
 @interface AuditUnrelatedSiblingVC : AuditSharedBaseVC @end
 @implementation AuditUnrelatedSiblingVC @end
 
+@interface _TtC12AlightMotion18ProjectPreviewView : UIView
+@property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@end
+@implementation _TtC12AlightMotion18ProjectPreviewView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _playerLayer = [AVPlayerLayer layer];
+        [self.layer addSublayer:_playerLayer];
+    }
+    return self;
+}
+@end
+
 // Mock AMCompInstruction with real ivar layout: renderMode(uint8), renderScale(float), reverseScale(double)
 @interface _TtC12AlightMotion17AMCompInstruction : NSObject <AVVideoCompositionInstruction> {
 @public
@@ -757,31 +771,47 @@ static int gBaseDidDisappearCalls = 0;
 - (void)play { _playCalls++; [self setRate:1.0f]; }
 - (CMTime)currentTime { return CMTimeMakeWithSeconds(_mockCurrentSec, 600); }
 - (AVPlayerItem *)currentItem { return _mockItem; }
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item { _mockItem = item; [super replaceCurrentItemWithPlayerItem:item]; }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta { (void)t;(void)tb;(void)ta; }
 @end
 
-@interface AuditTrackableRequest : AVAsynchronousVideoCompositionRequest
-@property (nonatomic, assign) int cancelCalls;
-@property (nonatomic, assign) int finishFrameCalls;
+@interface AuditTrackableRequest : AVAsynchronousVideoCompositionRequest {
+@public
+    _Atomic int _atomicCancelCalls;
+    _Atomic int _atomicFinishFrameCalls;
+}
+@property (nonatomic, readonly) int cancelCalls;
+@property (nonatomic, readonly) int finishFrameCalls;
 @end
 @implementation AuditTrackableRequest
-- (void)finishCancelledRequest { _cancelCalls++; [super finishCancelledRequest]; }
-- (void)finishWithComposedVideoFrame:(CVPixelBufferRef)f { _finishFrameCalls++; [super finishWithComposedVideoFrame:f]; }
+- (int)cancelCalls { return atomic_load(&_atomicCancelCalls); }
+- (int)finishFrameCalls { return atomic_load(&_atomicFinishFrameCalls); }
+- (void)finishCancelledRequest { atomic_fetch_add(&_atomicCancelCalls, 1); [super finishCancelledRequest]; }
+- (void)finishWithComposedVideoFrame:(CVPixelBufferRef)f { atomic_fetch_add(&_atomicFinishFrameCalls, 1); [super finishWithComposedVideoFrame:f]; }
 @end
 
-@interface _TtC12AlightMotion12AMCompositor : NSObject
+@interface _TtC12AlightMotion12AMCompositor : NSObject {
+@public
+    _Atomic int _atomicNativeStartCalls;
+}
 @property (nonatomic, assign) int nativeStartCalls;
 @property (nonatomic, assign) float observedInstrScaleAtNativeStart;
+@property (nonatomic, copy, nullable) void (^asyncRenderBlock)(AVAsynchronousVideoCompositionRequest *req);
 - (void)startVideoCompositionRequest:(AVAsynchronousVideoCompositionRequest *)request;
 @end
 @implementation _TtC12AlightMotion12AMCompositor
+- (int)nativeStartCalls { return atomic_load(&_atomicNativeStartCalls); }
+- (void)setNativeStartCalls:(int)v { atomic_store(&_atomicNativeStartCalls, v); }
 - (void)startVideoCompositionRequest:(AVAsynchronousVideoCompositionRequest *)request {
-    _nativeStartCalls++;
+    atomic_fetch_add(&_atomicNativeStartCalls, 1);
     id instr = request.videoCompositionInstruction;
     if (instr && gInstrRenderScaleOffset > 0) {
         float sc = 0.0f;
         memcpy(&sc, ((const uint8_t *)(__bridge const void *)instr) + gInstrRenderScaleOffset, sizeof(float));
         _observedInstrScaleAtNativeStart = sc;
+    }
+    if (_asyncRenderBlock) {
+        _asyncRenderBlock(request);
     }
 }
 @end
@@ -896,6 +926,7 @@ static void test_audit_01_partial_invalidation_rejects_late_stale_commit(void) {
     gCachedFPS = 30.0;
     gCachedDurationSec = 10.0;
     uint64_t sid = ++gProjectSessionID;
+    atomic_store(&gProjectSessionIDFast, sid);
     uint64_t oldGen = ++gCacheGenerationLocked;
     uint64_t oldTok = ++gPreRenderCancelTokenLocked;
     atomic_store(&gCacheGenerationFast, oldGen);
@@ -952,18 +983,23 @@ static void test_audit_01_partial_invalidation_rejects_late_stale_commit(void) {
     _TtC12AlightMotion17AMCompInstruction *liveInstr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
     AVMutableVideoComposition *liveComp = [AVMutableVideoComposition videoComposition];
     liveComp.instructions = @[liveInstr];
+    AMEditorPerfClaimOwnerSession(liveComp, sid);
+    AMEditorPerfClaimOwnerSession(liveInstr, sid);
 
     os_unfair_lock_lock(&gLiveStateLock);
+    gActiveProjectSessionID = sid;
+    gLiveBoundSessionID = sid;
     gOrigVideoComp = liveComp;
     gOrigInstruction = liveInstr;
     gDraftModeActive = NO;
     gScaleTransitionBarrierActive = NO;
     gInFlightOrigInstrRenders = 0;
+    gLiveRendersInFlightLocked = 0;
     os_unfair_lock_unlock(&gLiveStateLock);
     atomic_store(&gActiveLiveRenders, 0);
     atomic_store(&gInteracting, true);
 
-    // Dispatch active request #1 -> enters native render (gActiveLiveRenders == 1)
+    // Dispatch active request #1 -> enters native render (gLiveRendersInFlightLocked == 1)
     AVVideoCompositionRenderContext *rcLive = [[AVVideoCompositionRenderContext alloc] init];
     rcLive.videoComposition = liveComp;
     rcLive.renderScale = 1.0f;
@@ -974,6 +1010,7 @@ static void test_audit_01_partial_invalidation_rejects_late_stale_commit(void) {
     [compObj startVideoCompositionRequest:activeReq];
     assert(compObj.nativeStartCalls == 1);
     assert(atomic_load(&gActiveLiveRenders) == 1);
+    assert(gLiveRendersInFlightLocked == 1);
 
     // Send scrub request #2 while #1 is active -> parked in gPendingScrubRequest with immutable ingress ticket (newGen)
     AuditTrackableRequest *queuedReq = [[AuditTrackableRequest alloc] init];
@@ -1084,12 +1121,24 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
     player.mockItem = item;
     player.mockRate = 0.0f;
 
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = gProjectSessionID;
+    atomic_store(&gProjectSessionIDFast, sid);
+    os_unfair_lock_unlock(&gCacheLock);
+    AMEditorPerfClaimOwnerSession(player, sid);
+    AMEditorPerfClaimOwnerSession(item, sid);
+    AMEditorPerfClaimOwnerSession(origComp, sid);
+    AMEditorPerfClaimOwnerSession(instr, sid);
+
     os_unfair_lock_lock(&gLiveStateLock);
+    gActiveProjectSessionID = sid;
+    gLiveBoundSessionID = sid;
     gLivePlayer = player;
     gLivePlayerItem = item;
     gOrigVideoComp = origComp;
     gOrigInstruction = instr;
     gDraftModeActive = NO;
+    gLiveRendersInFlightLocked = 0;
     gInFlightOrigInstrRenders = 1; // 1 native render currently reading instr!
     os_unfair_lock_unlock(&gLiveStateLock);
 
@@ -1146,6 +1195,7 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
 
     atomic_store(&gActiveLiveRenders, 0);
     os_unfair_lock_lock(&gLiveStateLock);
+    gLiveRendersInFlightLocked = 0;
     gInFlightOrigInstrRenders = 0;
     gScaleTransitionBarrierActive = NO;
     os_unfair_lock_unlock(&gLiveStateLock);
@@ -1186,6 +1236,7 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
     // Clean up any replayed request after barrier release
     drainMainRunLoop(0.05);
     os_unfair_lock_lock(&gLiveStateLock);
+    gLiveRendersInFlightLocked = 0;
     gInFlightOrigInstrRenders = 0;
     gPendingScrubRequest = nil;
     os_unfair_lock_unlock(&gLiveStateLock);
@@ -1311,6 +1362,379 @@ static void test_audit_06_external_pause_and_bounded_stall_retries(void) {
     printf("PASS [GEMINI-AUDIT-06]: External pause respected (0 bounce) & stall auto-resume strictly capped at 3\n");
 }
 
+// [GEMINI-AUDIT-01 Round 3]: Cross-project ownership isolation when old VC/player/comp stay alive
+static void test_audit_01c_cross_project_ownership_isolation(void) {
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(replaceCurrentItemWithPlayerItem:),
+                         (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
+    AMEditorPerfSafeHook(AuditMockPlayerItem.class, @selector(setVideoComposition:),
+                         (IMP)hooked_AVPlayerItem_setVideoComp, (IMP *)&orig_AVPlayerItem_setVideoComp);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+
+    // 1. Build Project 1 (1920x1080, 20.0s, 30fps)
+    _TtC12AlightMotion13ProjectEditVC *vc1 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc1];
+    vc1.navigationController = nav;
+
+    _TtC12AlightMotion18ProjectPreviewView *preview1 =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc1.view addSubview:preview1];
+
+    _TtC12AlightMotion17AMCompInstruction *instr1 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
+    comp1.renderSize = CGSizeMake(1920, 1080);
+    comp1.frameDuration = CMTimeMake(1, 30);
+    comp1.instructions = @[instr1];
+
+    AuditMockPlayerItem *item1 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/p1.mp4"] options:nil]];
+    item1.mockComp = comp1;
+    AuditMockPlayer *player1 = [[AuditMockPlayer alloc] init];
+    player1.mockItem = item1;
+    [preview1.playerLayer setPlayer:player1];
+
+    [vc1 viewWillAppear:NO];
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid1 = gProjectSessionID;
+    os_unfair_lock_unlock(&gCacheLock);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gLivePlayer == player1);
+    assert(gOrigVideoComp == comp1);
+    assert(gLiveBoundSessionID == sid1);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // Render and cache frame 10 in Project 1
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc1 = [[AVVideoCompositionRenderContext alloc] init];
+    rc1.videoComposition = comp1;
+    rc1.renderScale = 1.0f;
+    AuditTrackableRequest *p1Req = [[AuditTrackableRequest alloc] init];
+    p1Req.renderContext = rc1;
+    p1Req.videoCompositionInstruction = instr1;
+    p1Req.compositionTime = CMTimeMake(10, 30);
+    [compObj startVideoCompositionRequest:p1Req];
+    CVPixelBufferRef pb1 = [rc1 newPixelBuffer];
+    [p1Req finishWithComposedVideoFrame:pb1];
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrame(sid1, 10, 0) != nil);
+
+    // 2. Enter Project 2 (IDENTICAL 1920x1080 size & IDENTICAL 20.0s duration!)
+    // vc1 is STILL ALIVE (viewDidDisappear not called yet), and vc2's player2 is NOT bound yet!
+    _TtC12AlightMotion13ProjectEditVC *vc2 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc2];
+    vc2.navigationController = nav;
+    (void)vc2.view; // empty root view, player2 not attached yet
+    [vc2 viewWillAppear:NO];
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid2 = gProjectSessionID;
+    assert(sid2 > sid1);
+    assert(gFrameCache.count == 0);
+    os_unfair_lock_unlock(&gCacheLock);
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gActiveProjectEditVC == vc2);
+    assert(gActiveProjectSessionID == sid2);
+    assert(gLiveBoundSessionID == 0);
+    assert(gLivePlayer == nil);
+    assert(gOrigVideoComp == nil);
+    assert(gOrigInstruction == nil);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // 3. Attack A: Old comp1 AND an unstamped stray comp from vc1 deliver requests while vc2 is unbound!
+    AuditTrackableRequest *oldCompLateReq = [[AuditTrackableRequest alloc] init];
+    oldCompLateReq.renderContext = rc1;
+    oldCompLateReq.videoCompositionInstruction = instr1;
+    oldCompLateReq.compositionTime = CMTimeMake(10, 30);
+    [compObj startVideoCompositionRequest:oldCompLateReq];
+    assert(objc_getAssociatedObject(oldCompLateReq, kAMRequestIngressTicketKey) == nil);
+    assert(objc_getAssociatedObject(oldCompLateReq, kAMRequestTagAssocKey) == nil);
+    [oldCompLateReq finishWithComposedVideoFrame:pb1];
+
+    _TtC12AlightMotion17AMCompInstruction *unstampedOldInstr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *unstampedOldComp = [AVMutableVideoComposition videoComposition];
+    unstampedOldComp.renderSize = CGSizeMake(1920, 1080);
+    unstampedOldComp.frameDuration = CMTimeMake(1, 30);
+    unstampedOldComp.instructions = @[unstampedOldInstr];
+    AVVideoCompositionRenderContext *rcUnstamped = [[AVVideoCompositionRenderContext alloc] init];
+    rcUnstamped.videoComposition = unstampedOldComp;
+    rcUnstamped.renderScale = 1.0f;
+    AuditTrackableRequest *unstampedReq = [[AuditTrackableRequest alloc] init];
+    unstampedReq.renderContext = rcUnstamped;
+    unstampedReq.videoCompositionInstruction = unstampedOldInstr;
+    unstampedReq.compositionTime = CMTimeMake(12, 30);
+    [compObj startVideoCompositionRequest:unstampedReq];
+    assert(objc_getAssociatedObject(unstampedReq, kAMRequestIngressTicketKey) == nil);
+    assert(objc_getAssociatedObject(unstampedReq, kAMRequestTagAssocKey) == nil);
+    [unstampedReq finishWithComposedVideoFrame:pb1];
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gOrigVideoComp == nil);
+    assert(gLiveBoundSessionID == 0);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    assert(AMEditorPerfLookupFrame(sid2, 10, 0) == nil);
+    assert(AMEditorPerfLookupFrame(sid2, 12, 0) == nil);
+
+    // 4. Attack B: Let vc1's delayed 0.04s & 0.35s discover blocks fire while vc2 is still unbound!
+    drainMainRunLoop(0.42);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gLivePlayer == nil);
+    assert(gOrigVideoComp == nil);
+    assert(gLiveBoundSessionID == 0);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // 5. Attack C: Old preview1.playerLayer / player1 / item1 fire setPlayer: / replaceItem: / setVideoComposition:
+    // (including a brand-new unstamped player attached to vc1's layer!)
+    AuditMockPlayer *freshPlayerInOldVC = [[AuditMockPlayer alloc] init];
+    freshPlayerInOldVC.mockItem = [[AuditMockPlayerItem alloc] initWithAsset:item1.asset];
+    ((AuditMockPlayerItem *)freshPlayerInOldVC.mockItem).mockComp = unstampedOldComp;
+    [preview1.playerLayer setPlayer:player1];
+    [preview1.playerLayer setPlayer:freshPlayerInOldVC];
+    [player1 replaceCurrentItemWithPlayerItem:item1];
+    [freshPlayerInOldVC replaceCurrentItemWithPlayerItem:freshPlayerInOldVC.mockItem];
+    [item1 setVideoComposition:comp1];
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gLivePlayer == nil);
+    assert(gOrigVideoComp == nil);
+    assert(gLiveBoundSessionID == 0);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // 6. Now vc2 mounts its own ProjectPreviewView (1920x1080, 20.0s — identical dimensions & duration to vc1!)
+    _TtC12AlightMotion18ProjectPreviewView *preview2 =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc2.view addSubview:preview2];
+    _TtC12AlightMotion17AMCompInstruction *instr2 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp2 = [AVMutableVideoComposition videoComposition];
+    comp2.renderSize = CGSizeMake(1920, 1080);
+    comp2.frameDuration = CMTimeMake(1, 30);
+    comp2.instructions = @[instr2];
+    AuditMockPlayerItem *item2 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/p2.mp4"] options:nil]];
+    item2.mockComp = comp2;
+    AuditMockPlayer *player2 = [[AuditMockPlayer alloc] init];
+    player2.mockItem = item2;
+    [preview2.playerLayer setPlayer:player2];
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gLivePlayer == player2);
+    assert(gOrigVideoComp == comp2);
+    assert(gLiveBoundSessionID == sid2);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // 7. vc1's late viewDidDisappear: fires after transition -> MUST NOT disturb vc2!
+    vc1.navigationController = nil;
+    vc1.isMovingFromParentViewController = YES;
+    [vc1 viewDidDisappear:NO];
+    assert(atomic_load(&gEditorActive) == true);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gActiveProjectEditVC == vc2);
+    assert(gLivePlayer == player2);
+    assert(gOrigVideoComp == comp2);
+    assert(gLiveBoundSessionID == sid2);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // 8. vc2 renders frame 10 -> misses cache (zero cross-project contamination), gets sid2 ticket & commits cleanly
+    assert(AMEditorPerfLookupFrame(sid2, 10, 0) == nil);
+    AVVideoCompositionRenderContext *rc2 = [[AVVideoCompositionRenderContext alloc] init];
+    rc2.videoComposition = comp2;
+    rc2.renderScale = 1.0f;
+    AuditTrackableRequest *p2Req = [[AuditTrackableRequest alloc] init];
+    p2Req.renderContext = rc2;
+    p2Req.videoCompositionInstruction = instr2;
+    p2Req.compositionTime = CMTimeMake(10, 30);
+    int beforeP2Native = compObj.nativeStartCalls;
+    [compObj startVideoCompositionRequest:p2Req];
+    assert(compObj.nativeStartCalls == beforeP2Native + 1);
+    AMRequestIngressTicket *p2Ticket = objc_getAssociatedObject(p2Req, kAMRequestIngressTicketKey);
+    assert(p2Ticket != nil && p2Ticket.sessionID == sid2);
+    [p2Req finishWithComposedVideoFrame:pb1];
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrame(sid2, 10, 0) != nil);
+
+    vc2.navigationController = nil;
+    vc2.isMovingFromParentViewController = YES;
+    [vc2 viewDidDisappear:NO];
+    CVPixelBufferRelease(pb1);
+    printf("PASS [GEMINI-AUDIT-01c]: Cross-project session ownership isolates delayed discover, setPlayer/replaceItem & first ingress\n");
+}
+
+// [GEMINI-AUDIT-07]: Unified gLiveStateLock admission + single-slot parking prevents lost wakeups
+static int gAudit07HookMode = 0;
+static AuditTrackableRequest *gAudit07InFlightToFinish = nil;
+static CVPixelBufferRef gAudit07DummyPB = NULL;
+
+static void audit07BeforeDispatchLockInterleave(void) {
+    int mode = gAudit07HookMode;
+    gAudit07HookMode = 0;
+    if (mode == 1) {
+        // Main thread clears barrier & sees empty slot right BEFORE worker acquires gLiveStateLock!
+        AMEditorPerfReleaseBarrierAndDrainQueuedScrub();
+    } else if (mode == 2 && gAudit07InFlightToFinish) {
+        // Last active render finishes & sees empty slot right BEFORE worker acquires gLiveStateLock!
+        AuditTrackableRequest *toFinish = gAudit07InFlightToFinish;
+        gAudit07InFlightToFinish = nil;
+        [toFinish finishWithComposedVideoFrame:gAudit07DummyPB];
+    }
+}
+
+static void test_audit_07_single_slot_no_lost_wakeup(void) {
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gInteracting, true);
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1920, 1080);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[instr];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/a7.mp4"] options:nil]];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = comp;
+    rc.renderScale = 1.0f;
+    CVPixelBufferRef pb = [rc newPixelBuffer];
+    gAudit07DummyPB = pb;
+
+    // 7A: Forced interleaving — barrier closes right before worker acquires gLiveStateLock to park!
+    os_unfair_lock_lock(&gLiveStateLock);
+    gScaleTransitionBarrierActive = YES;
+    gLiveRendersInFlightLocked = 0;
+    gInFlightOrigInstrRenders = 0;
+    gPendingScrubRequest = nil;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    atomic_store(&gActiveLiveRenders, 0);
+
+    AuditTrackableRequest *req7A = [[AuditTrackableRequest alloc] init];
+    req7A.renderContext = rc;
+    req7A.videoCompositionInstruction = instr;
+    req7A.compositionTime = CMTimeMake(30, 30);
+
+    gAuditBeforeDispatchLockHook = audit07BeforeDispatchLockInterleave;
+    gAudit07HookMode = 1;
+    [compObj startVideoCompositionRequest:req7A];
+    gAuditBeforeDispatchLockHook = NULL;
+
+    // Must NOT be stranded in gPendingScrubRequest; must have entered native directly!
+    assert(gPendingScrubRequest == nil);
+    assert(compObj.nativeStartCalls == 1);
+    [req7A finishWithComposedVideoFrame:pb];
+    assert(req7A.finishFrameCalls == 1);
+    assert(gLiveRendersInFlightLocked == 0);
+
+    // 7B: Forced interleaving — last active frame finishes right before worker acquires gLiveStateLock!
+    AuditTrackableRequest *active1 = [[AuditTrackableRequest alloc] init];
+    active1.renderContext = rc;
+    active1.videoCompositionInstruction = instr;
+    active1.compositionTime = CMTimeMake(31, 30);
+    [compObj startVideoCompositionRequest:active1];
+    assert(gLiveRendersInFlightLocked == 1);
+
+    AuditTrackableRequest *req7B = [[AuditTrackableRequest alloc] init];
+    req7B.renderContext = rc;
+    req7B.videoCompositionInstruction = instr;
+    req7B.compositionTime = CMTimeMake(32, 30);
+
+    gAudit07InFlightToFinish = active1;
+    gAuditBeforeDispatchLockHook = audit07BeforeDispatchLockInterleave;
+    gAudit07HookMode = 2;
+    [compObj startVideoCompositionRequest:req7B];
+    gAuditBeforeDispatchLockHook = NULL;
+
+    // active1 finished inside hook -> req7B saw gLiveRendersInFlightLocked == 0 under same lock -> admitted immediately!
+    assert(gPendingScrubRequest == nil);
+    assert(compObj.nativeStartCalls == 3);
+    [req7B finishWithComposedVideoFrame:pb];
+    assert(req7B.finishFrameCalls == 1);
+    assert(gLiveRendersInFlightLocked == 0);
+
+    // 7C: Multi-threaded high-contention stress across GCD worker queues + main-thread barrier toggles (160 requests)
+    const int kTotalReqs = 160;
+    NSMutableArray<AuditTrackableRequest *> *allReqs = [NSMutableArray arrayWithCapacity:kTotalReqs];
+    for (int i = 0; i < kTotalReqs; i++) {
+        AuditTrackableRequest *r = [[AuditTrackableRequest alloc] init];
+        r.renderContext = rc;
+        r.videoCompositionInstruction = instr;
+        r.compositionTime = CMTimeMake(100 + i, 30);
+        [allReqs addObject:r];
+    }
+
+    compObj.asyncRenderBlock = ^(AVAsynchronousVideoCompositionRequest *req) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_USEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            [req finishWithComposedVideoFrame:pb];
+        });
+    };
+
+    dispatch_queue_t submitQ = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (int i = 0; i < kTotalReqs; i++) {
+        AuditTrackableRequest *r = allReqs[i];
+        dispatch_async(submitQ, ^{
+            usleep((useconds_t)((i % 5) * 120));
+            [compObj startVideoCompositionRequest:r];
+        });
+        if (i % 20 == 0) {
+            AMEditorPerfRequestEnterDraftMode();
+        } else if (i % 20 == 10) {
+            AMEditorPerfRequestRestoreFullResolution(NO);
+        }
+    }
+
+    // Drain runloop & wait up to 5.0s for all 160 requests to reach terminal state (finished or cancelled)
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+    int completedOrCancelled = 0;
+    while ([deadline timeIntervalSinceNow] > 0) {
+        drainMainRunLoop(0.02);
+        completedOrCancelled = 0;
+        for (AuditTrackableRequest *r in allReqs) {
+            if (r.finishFrameCalls > 0 || r.cancelCalls > 0) {
+                completedOrCancelled++;
+            }
+        }
+        if (completedOrCancelled == kTotalReqs && gLiveRendersInFlightLocked == 0 && gPendingScrubRequest == nil) {
+            break;
+        }
+    }
+    compObj.asyncRenderBlock = nil;
+
+    assert(completedOrCancelled == kTotalReqs);
+    assert(gPendingScrubRequest == nil);
+    assert(gLiveRendersInFlightLocked == 0);
+    assert(gInFlightOrigInstrRenders == 0);
+
+    AMEditorPerfRequestRestoreFullResolution(NO);
+    atomic_store(&gInteracting, false);
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    gAudit07DummyPB = NULL;
+    CVPixelBufferRelease(pb);
+    printf("PASS [GEMINI-AUDIT-07]: Single-slot same-lock admission/drain verified (0 lost wakeups across forced & 160x concurrent races)\n");
+}
+
 int main(void) {
     @autoreleasepool {
         test_audit_05_safe_hook_no_base_pollution();
@@ -1318,7 +1742,9 @@ int main(void) {
         test_audit_02_in_flight_fence_protects_shared_instruction();
         test_audit_04_background_blocks_delayed_prerender_and_stale_encode();
         test_audit_06_external_pause_and_bounded_stall_retries();
-        printf("ALL 5 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n");
+        test_audit_01c_cross_project_ownership_isolation();
+        test_audit_07_single_slot_no_lost_wakeup();
+        printf("ALL 7 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n");
     }
     return 0;
 }
