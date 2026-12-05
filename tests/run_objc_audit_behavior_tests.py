@@ -800,15 +800,28 @@ static int gBaseDidDisappearCalls = 0;
 @property (nonatomic, assign) int playCalls;
 @property (nonatomic, assign) int seekZeroCalls;
 @property (nonatomic, assign) int seekCompCalls;
+@property (nonatomic, assign) int seekTolCompCalls;
 @property (nonatomic, assign) double lastSeekSec;
 @property (nonatomic, assign) BOOL resetTimeOnReplace;
+@property (nonatomic, assign) double replaceResetToSec;
 @property (nonatomic, assign) float mockRate;
 @property (nonatomic, assign) double mockCurrentSec;
 @property (nonatomic, strong, nullable) AVPlayerItem *mockItem;
+@property (nonatomic, assign) BOOL nextSeekCustomEnabled;
+@property (nonatomic, assign) BOOL nextSeekShouldFinish;
+@property (nonatomic, assign) BOOL nextSeekUpdatesTime;
+@property (nonatomic, assign) double nextSeekDelaySec;
+@property (nonatomic, assign) BOOL nextSeekConsumeOnce;
 @end
 @implementation AuditMockPlayer
 - (instancetype)init {
-    if ((self = [super init])) { _mockCurrentSec = 3.0; }
+    if ((self = [super init])) {
+        _mockCurrentSec = 3.0;
+        _replaceResetToSec = 0.0;
+        _nextSeekShouldFinish = YES;
+        _nextSeekUpdatesTime = YES;
+        _nextSeekConsumeOnce = YES;
+    }
     return self;
 }
 - (float)rate { return _mockRate; }
@@ -818,15 +831,46 @@ static int gBaseDidDisappearCalls = 0;
 - (AVPlayerItem *)currentItem { return _mockItem; }
 - (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
     _mockItem = item;
-    if (_resetTimeOnReplace) { _mockCurrentSec = 0.0; }
+    if (_resetTimeOnReplace) { _mockCurrentSec = _replaceResetToSec; }
     [super replaceCurrentItemWithPlayerItem:item];
+}
+- (void)seekToTime:(CMTime)t {
+    double s = CMTimeGetSeconds(t);
+    _lastSeekSec = s;
+    if (isfinite(s) && s < 0.05) _seekZeroCalls++;
+    if (isfinite(s) && s >= 0.0) _mockCurrentSec = s;
+}
+- (void)_auditExecuteSeekToTime:(CMTime)t completionHandler:(void (^)(BOOL))ch {
+    double s = CMTimeGetSeconds(t);
+    _lastSeekSec = s;
+    BOOL useCustom = _nextSeekCustomEnabled;
+    BOOL shouldFinish = useCustom ? _nextSeekShouldFinish : YES;
+    BOOL updatesTime = useCustom ? _nextSeekUpdatesTime : YES;
+    double delaySec = useCustom ? _nextSeekDelaySec : 0.0;
+    if (useCustom && _nextSeekConsumeOnce) {
+        _nextSeekCustomEnabled = NO;
+    }
+    if (delaySec > 0.0001) {
+        __weak AuditMockPlayer *weakSelf = self;
+        void (^copiedCh)(BOOL) = [ch copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            AuditMockPlayer *strongSelf = weakSelf;
+            if (strongSelf && updatesTime && isfinite(s) && s >= 0.0) {
+                strongSelf.mockCurrentSec = s;
+            }
+            if (copiedCh) copiedCh(shouldFinish);
+        });
+    } else {
+        if (updatesTime && isfinite(s) && s >= 0.0) {
+            _mockCurrentSec = s;
+        }
+        if (ch) ch(shouldFinish);
+    }
 }
 - (void)seekToTime:(CMTime)t completionHandler:(void (^)(BOOL))ch {
     _seekCompCalls++;
-    double s = CMTimeGetSeconds(t);
-    _lastSeekSec = s;
-    if (isfinite(s) && s >= 0.0) _mockCurrentSec = s;
-    if (ch) ch(YES);
+    [self _auditExecuteSeekToTime:t completionHandler:ch];
 }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta {
     (void)tb; (void)ta;
@@ -834,6 +878,11 @@ static int gBaseDidDisappearCalls = 0;
     _lastSeekSec = s;
     if (isfinite(s) && s < 0.05) _seekZeroCalls++;
     if (isfinite(s) && s >= 0.0) _mockCurrentSec = s;
+}
+- (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta completionHandler:(void (^)(BOOL))ch {
+    (void)tb; (void)ta;
+    _seekTolCompCalls++;
+    [self _auditExecuteSeekToTime:t completionHandler:ch];
 }
 @end
 
@@ -2804,6 +2853,374 @@ static void test_v12_prerender_idle_wake_after_late_frame_and_cancellations(void
     printf("PASS [V12-PRERENDER-IDLE-WAKE]: Late-frame & fence-restore wake verified; play/bg/switch/export/interact cancellations & zero-dup verified\n");
 }
 
+// [V13-BG-SEEK-CANCEL-RETRY-PREEMPT]: Verifies P2-1 via real production seek/replace/setRate hooks:
+// (1) Cancelled rebuild seek (finished=NO) at non-zero stale pos 2.00s (target 5.50s) NEVER resumes at 2.00s;
+//     issues 1 bounded retry seek to 5.50s and only resumes after YES + timeNearTarget!
+// (2) If bounded retry seek ALSO finishes NO (still at 2.00s), aborts cleanly (rate=0, gUserWantsPlaying=NO, <=1 retry)!
+// (3) New external seek preemption during delayed rebuild seek cancels auto-resume & preserves new seek position (1.20s)!
+// (4) User pause on main thread during delayed rebuild seek cancels retry & auto-resume!
+// (5) Fallback timer with stale non-zero pos 2.00s (target 5.50s) relocates via bounded seek before resuming!
+static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(replaceCurrentItemWithPlayerItem:),
+                         (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:),
+                         (IMP)hooked_AVPlayer_seek, (IMP *)&orig_AVPlayer_seek);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekComp, (IMP *)&orig_AVPlayer_seekComp);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:),
+                         (IMP)hooked_AVPlayer_seekTol, (IMP *)&orig_AVPlayer_seekTol);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekTolComp, (IMP *)&orig_AVPlayer_seekTolComp);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastInteractionAt = 0;
+    gLastExplicitEditAt = 0;
+    gAuditActiveGestureOverride = NULL;
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    AuditMockPlayerItem *(^makeItem)(NSString *) = ^AuditMockPlayerItem *(NSString *name) {
+        _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+        AVMutableVideoComposition *c = [AVMutableVideoComposition videoComposition];
+        c.renderSize = CGSizeMake(1080, 1920);
+        c.frameDuration = CMTimeMake(1, 30);
+        c.instructions = @[ins];
+        AuditMockPlayerItem *it = [[AuditMockPlayerItem alloc] initWithAsset:
+            [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:name] options:nil]];
+        it.mockComp = c;
+        return it;
+    };
+
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.resetTimeOnReplace = YES;
+    player.replaceResetToSec = 2.00; // Non-zero stale position (2.00s vs target 5.50s)
+    player.mockCurrentSec = 5.50;
+    player.mockItem = makeItem(@"/tmp/v13_bg0.mp4");
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    // 1A. Rebuild seek finishes NO (async 0.03s) leaving player at stale 2.00s ->
+    //     MUST NOT resume at 2.00s; issues 1 bounded retry seek to 5.50s (YES) -> resumes at 5.50s!
+    [player setRate:1.0f];
+    player.mockCurrentSec = 5.50;
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = NO;
+    player.nextSeekUpdatesTime = NO;
+    player.nextSeekDelaySec = 0.03;
+    player.nextSeekConsumeOnce = YES; // retry seek uses default YES + updates mockCurrentSec=5.50
+    int retryCallsBefore1A = player.seekTolCompCalls;
+    AuditMockPlayerItem *it1A = makeItem(@"/tmp/v13_bg1a.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it1A];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    // Right after bg dispatch (before 30ms seek callback): still paused at 2.00s
+    assert(player.rate < 0.01f);
+    assert(fabs(player.mockCurrentSec - 2.00) < 0.05);
+    drainMainRunLoop(0.12);
+    assert(player.seekTolCompCalls == retryCallsBefore1A + 1); // exactly 1 bounded retry seek!
+    assert(fabs(player.mockCurrentSec - 5.50) < 0.05);         // relocated to 5.50s!
+    assert(player.rate > 0.9f);                                // resumed only AFTER relocation!
+
+    // 1B. Rebuild seek finishes NO AND bounded retry seek ALSO finishes NO (stays at stale 2.00s) ->
+    //     MUST NOT resume at 2.00s, MUST abort after 1 retry with rate=0 & gUserWantsPlaying=NO!
+    player.mockCurrentSec = 5.50;
+    [player setRate:1.0f];
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = NO;
+    player.nextSeekUpdatesTime = NO;
+    player.nextSeekDelaySec = 0.02;
+    player.nextSeekConsumeOnce = NO; // BOTH original and retry seek fail!
+    int retryCallsBefore1B = player.seekTolCompCalls;
+    AuditMockPlayerItem *it1B = makeItem(@"/tmp/v13_bg1b.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it1B];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.14);
+    assert(player.seekTolCompCalls == retryCallsBefore1B + 1); // bounded to max 1 retry!
+    assert(fabs(player.mockCurrentSec - 2.00) < 0.05);
+    assert(player.rate < 0.01f);                               // NEVER resumed at wrong 2.00s!
+    assert(gUserWantsPlaying == NO);
+    player.nextSeekCustomEnabled = NO;
+
+    // 2. New external seek preemption during delayed rebuild seek ->
+    //    cancels pending rebuild token, keeps new seek pos 1.20s, does NOT auto-resume!
+    player.mockCurrentSec = 5.50;
+    [player setRate:1.0f];
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = NO; // cancelled by new external seek
+    player.nextSeekUpdatesTime = NO;
+    player.nextSeekDelaySec = 0.07;
+    player.nextSeekConsumeOnce = YES;
+    int retryCallsBefore2 = player.seekTolCompCalls;
+    AuditMockPlayerItem *it2 = makeItem(@"/tmp/v13_bg2.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it2];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.02);
+    // External new seek preempts before delayed rebuild callback fires!
+    [player seekToTime:CMTimeMakeWithSeconds(1.20, 600)];
+    drainMainRunLoop(0.14);
+    assert(player.seekTolCompCalls == retryCallsBefore2); // no retry seek!
+    assert(fabs(player.mockCurrentSec - 1.20) < 0.05);    // preserved external 1.20s!
+    assert(player.rate < 0.01f);                          // stayed paused!
+    assert(gUserWantsPlaying == NO);
+
+    // 3. User taps Pause on main thread during delayed rebuild seek (even if seek finishes YES) ->
+    //    MUST stay paused and MUST NOT issue retry or resume!
+    player.mockCurrentSec = 5.50;
+    [player setRate:1.0f];
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = NO;
+    player.nextSeekUpdatesTime = NO;
+    player.nextSeekDelaySec = 0.06;
+    player.nextSeekConsumeOnce = YES;
+    int retryCallsBefore3 = player.seekTolCompCalls;
+    AuditMockPlayerItem *it3 = makeItem(@"/tmp/v13_bg3.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it3];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.02);
+    [player setRate:0.0f]; // user pause on main thread!
+    drainMainRunLoop(0.12);
+    assert(player.seekTolCompCalls == retryCallsBefore3);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+
+    // 4. Fallback path (no SceneComp seek issued) with player stuck at stale non-zero 2.00s (target 5.50s) ->
+    //    relocates to 5.50s via bounded seek and resumes at 5.50s (never resumes at 2.00s)!
+    player.mockCurrentSec = 5.50;
+    [player setRate:1.0f];
+    player.nextSeekCustomEnabled = NO;
+    int retryCallsBefore4 = player.seekTolCompCalls;
+    AuditMockPlayerItem *it4 = makeItem(@"/tmp/v13_bg4.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it4];
+        // Intentionally NO SceneComp seek -> triggers 220ms fallback timer!
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.30);
+    assert(player.seekTolCompCalls == retryCallsBefore4 + 1);
+    assert(fabs(player.mockCurrentSec - 5.50) < 0.05);
+    assert(player.rate > 0.9f);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V13-BG-SEEK-CANCEL-RETRY]: Cancelled seek NO/stale-pos bounded retry, abort cap, external seek preempt, user pause & fallback verified\n");
+}
+
+// [V13-QUEUED-REPLAY-CACHE-HIT-WAKE]: Reproduces exact P2-2 race via production compositor & finishFrame hooks:
+// A renders frame F in-flight; B misses cache on same frame F and parks in single-slot gPendingScrubRequest;
+// pause idle deadline (220ms) registers gPreRenderWaitingForIdle; encode commits frame F before B replays;
+// A finishes -> CleanupRequest skips preWake (nextReq=B) and replays B -> B hits cache directly (0 native render / 0 Cleanup) ->
+// replay cache-hit terminal path wakes idle prerender once! Plus play & project-switch cancellation negatives!
+static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithComposedVideoFrame:),
+                         (IMP)hooked_AVRequest_finishFrame, (IMP *)&orig_AVRequest_finishFrame);
+    AMEditorPerfSafeHook(_TtC12AlightMotion12AMCompositor.class, @selector(startVideoCompositionRequest:),
+                         (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    atomic_store(&gBypassCacheForNextRefresh, false);
+    gLastInteractionAt = 0;
+    gLastExplicitEditAt = 0;
+    gAuditActiveGestureOverride = NULL;
+
+    _TtC12AlightMotion13ProjectEditVC *vc1 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc1];
+    vc1.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview1 =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc1.view addSubview:preview1];
+
+    _TtC12AlightMotion17AMCompInstruction *instr1 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
+    comp1.renderSize = CGSizeMake(1080, 1920);
+    comp1.frameDuration = CMTimeMake(1, 30);
+    comp1.instructions = @[instr1];
+    AuditMockPlayerItem *item1 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v13_p22.mp4"] options:nil]];
+    item1.mockComp = comp1;
+    AuditMockPlayer *player1 = [[AuditMockPlayer alloc] init];
+    player1.mockCurrentSec = 3.00;
+    player1.mockItem = item1;
+    [preview1.playerLayer setPlayer:player1];
+    [vc1 viewWillAppear:NO];
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    compObj.asyncRenderBlock = nil; // keep A in-flight until we finish it!
+
+    CVPixelBufferRef pb = NULL;
+    CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, NULL, &pb);
+    assert(pb != NULL);
+
+    AuditTrackableRequest *(^makeReq)(int64_t) = ^AuditTrackableRequest *(int64_t frameNo) {
+        AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+        rc.videoComposition = gOrigVideoComp;
+        rc.renderScale = 1.0f;
+        rc.highQualityRendering = NO;
+        AuditTrackableRequest *req = [[AuditTrackableRequest alloc] init];
+        req.renderContext = rc;
+        req.videoCompositionInstruction = instr1;
+        req.compositionTime = CMTimeMake(frameNo, 30);
+        return req;
+    };
+
+    // --- 1. Positive: A in-flight (f=90), B cache-misses & parks in single-slot (f=90), pause -> wait registered,
+    //        encode commits f=90 ahead of B replay, A finishes -> B replays & hits cache -> wakes prerender once! ---
+    AMEditorPerfClearCache(YES);
+    atomic_store(&gStatMetalRenderCount, 0);
+    atomic_store(&gStatMetalRenderTotalUS, 0);
+    [player1 setRate:1.0f];
+    assert(gDraftModeActive == NO);
+
+    AuditTrackableRequest *reqA = makeReq(90);
+    AuditTrackableRequest *reqB = makeReq(90);
+    [compObj startVideoCompositionRequest:reqA];
+    assert(compObj.nativeStartCalls == 1);
+    // B arrives while cache has NO frame 90 -> real cache miss -> parks in gPendingScrubRequest!
+    assert(AMEditorPerfLookupFrame(gActiveProjectSessionID, 90, 0) == nil);
+    [compObj startVideoCompositionRequest:reqB];
+    assert(compObj.nativeStartCalls == 1); // B parked, did not start native render
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gLiveRendersInFlightLocked == 1);
+    assert(gPendingScrubRequest == reqB);
+    uint64_t sid1 = gActiveProjectSessionID;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    int initBase = atomic_load(&gAuditPreRenderGenInitCount);
+    uint64_t hitsBase = atomic_load(&gStatCacheHits);
+    [player1 setRate:0.0f]; // schedules 220ms idle
+    drainMainRunLoop(0.30);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBase);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    assert(atomic_load(&gPreRenderWaitingForIdleFast) == true);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // Deterministically simulate gEncodeQueue winning the race ahead of global queue B replay
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t curGen = gCacheGenerationLocked;
+    uint64_t curTok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    AMEditorPerfEncodeAndStorePixelBufferWithQuality(
+        pb, sid1, 90, curGen, curTok, atomic_load(&gAppForegroundEpoch), NO, 10.0f, NO);
+    dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrame(sid1, 90, 0) != nil);
+
+    // Finish A via production hook: CleanupRequest sees nextReq==reqB (so skips preWake!), replays reqB ->
+    // reqB hits cache directly (0 native render / 0 CleanupRequest) -> replay_cache_hit wakes idle prerender!
+    [reqA finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.24);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(reqB.finishFrameCalls == 1);
+    assert(compObj.nativeStartCalls == 1); // B NEVER entered native compositor or CleanupRequest!
+    assert(atomic_load(&gStatCacheHits) == hitsBase + 1);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBase + 1); // woke exactly once!
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == NO);
+    assert(atomic_load(&gPreRenderWaitingForIdleFast) == false);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    // Stay idle: no busy loop / no duplicate generator!
+    drainMainRunLoop(0.18);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBase + 1);
+
+    // --- 2. Negative A: User starts playing before B replay cache-hit -> MUST NOT wake prerender! ---
+    AMEditorPerfCancelPreRender();
+    dispatch_sync(gPreRenderQueue, ^{});
+    AMEditorPerfClearCache(YES);
+    [player1 setRate:1.0f];
+    AuditTrackableRequest *reqA2 = makeReq(91);
+    AuditTrackableRequest *reqB2 = makeReq(91);
+    int nativeBefore2 = compObj.nativeStartCalls;
+    [compObj startVideoCompositionRequest:reqA2];
+    [compObj startVideoCompositionRequest:reqB2];
+    assert(compObj.nativeStartCalls == nativeBefore2 + 1);
+    int initNegPlay = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    os_unfair_lock_lock(&gCacheLock);
+    curGen = gCacheGenerationLocked;
+    curTok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    AMEditorPerfEncodeAndStorePixelBufferWithQuality(
+        pb, sid1, 91, curGen, curTok, atomic_load(&gAppForegroundEpoch), NO, 10.0f, NO);
+    dispatch_sync(gEncodeQueue, ^{});
+    [player1 setRate:1.0f]; // playing cancels idle wait!
+    [reqA2 finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.22);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(reqB2.finishFrameCalls == 1);
+    assert(compObj.nativeStartCalls == nativeBefore2 + 1);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNegPlay);
+
+    // --- 3. Negative B: Project switch before B replay -> MUST NOT wake prerender! ---
+    AMEditorPerfClearCache(YES);
+    AuditTrackableRequest *reqA3 = makeReq(92);
+    AuditTrackableRequest *reqB3 = makeReq(92);
+    [compObj startVideoCompositionRequest:reqA3];
+    [compObj startVideoCompositionRequest:reqB3];
+    int initNegSwitch = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    _TtC12AlightMotion13ProjectEditVC *vc2 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc2];
+    vc2.navigationController = nav;
+    [vc2 viewWillAppear:NO]; // project switch invalidates wait & flushes/cancels stale queued B3
+    [reqA3 finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.22);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNegSwitch);
+
+    CVPixelBufferRelease(pb);
+    vc2.navigationController = nil;
+    vc2.isMovingFromParentViewController = YES;
+    [vc2 viewDidDisappear:NO];
+    printf("PASS [V13-QUEUED-REPLAY-CACHE-HIT]: Queued scrub cache-hit terminal wakes idle prerender once; play & switch cancellations verified\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -2824,7 +3241,9 @@ int main(void) {
         test_v11_prerender_copy_preserves_ownership_and_stores_frames(); fflush(stdout);
         test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(); fflush(stdout);
         test_v12_prerender_idle_wake_after_late_frame_and_cancellations(); fflush(stdout);
-        printf("ALL 14 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v13_bg_rebuild_seek_cancel_retry_and_preempt(); fflush(stdout);
+        test_v13_queued_scrub_cache_hit_wakes_idle_prerender(); fflush(stdout);
+        printf("ALL 16 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }

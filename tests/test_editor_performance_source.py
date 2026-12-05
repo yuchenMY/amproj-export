@@ -139,6 +139,24 @@ class EditorPerformanceContractTests(unittest.TestCase):
         ):
             self.assertIn(token, PERF_SRC)
 
+    def test_v13_bg_seek_retry_preempt_and_replay_cache_hit_wake_guards(self):
+        for token in (
+            "gBgRebuildSeekRetryCount",
+            "gBgRebuildInternalSeeking",
+            "needBoundedRetrySeek",
+            "timeNearTarget",
+            "comp.bg_seek_retry",
+            "comp.bg_seek_abort",
+            "AMEditorPerfOnExternalSeekObserved",
+            "gPreRenderWaitingForIdleFast",
+            "AMEditorPerfMaybeWakeWaitingPreRenderIfIdle",
+            "replay_cache_hit",
+            "replay_cancel_owner",
+            "replay_cancel_stale",
+            "dispatch_cancel_self",
+        ):
+            self.assertIn(token, PERF_SRC)
+
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
         self.assertIn("-framework Accelerate", MAKEFILE)

@@ -261,6 +261,7 @@ static uint64_t gActivePreRenderRunGen = 0;
 static uint64_t gActivePreRenderRunFgEpoch = 0;
 // 会话/前台纪元绑定的「等待空闲预渲染」一次性唤醒意图（仅在 gLiveStateLock 保护下读写）
 static BOOL gPreRenderWaitingForIdle = NO;
+static _Atomic BOOL gPreRenderWaitingForIdleFast = false;
 static uint64_t gPreRenderWaitSessionID = 0;
 static uint64_t gPreRenderWaitFgEpoch = 0;
 static uint64_t gPreRenderWaitScheduleSeq = 0;
@@ -328,6 +329,8 @@ static double gBgRebuildTargetSec = 0.0;
 static float gBgRebuildResumeRate = 1.0f;
 static uint64_t gBgRebuildSessionID = 0;
 static uint64_t gBgRebuildFgEpoch = 0;
+static int gBgRebuildSeekRetryCount = 0;
+static BOOL gBgRebuildInternalSeeking = NO;
 static int gConsecutiveBgRebuildResumes = 0;
 static double gLastBgRebuildPlayheadSec = -1.0;
 static CFTimeInterval gLastReplaceItemAt = 0;
@@ -432,6 +435,7 @@ typedef struct {
 static void AMEditorPerfClearWaitingPreRenderLocked(void);
 static AMPreRenderWakeTicket AMEditorPerfConsumeWaitingPreRenderWakeLocked(uint64_t curFgEpoch);
 static void AMEditorPerfDispatchPreRenderWakeTicket(AMPreRenderWakeTicket ticket, double delaySec, NSString *sourceTag);
+static void AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(NSString *sourceTag);
 static void AMEditorPerfCancelPreRender(void);
 static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL fromIdleWake);
 static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec);
@@ -1227,6 +1231,10 @@ static void AMEditorPerfCancelPendingBgRebuildResumeLocked(void) {
     gBgRebuildAwaitingSeek = NO;
     gBgRebuildSeekIntercepted = NO;
     gBgRebuildTargetItem = nil;
+    gBgRebuildTargetSec = 0.0;
+    gBgRebuildSessionID = 0;
+    gBgRebuildFgEpoch = 0;
+    gBgRebuildSeekRetryCount = 0;
     ++gBgRebuildResumeSeq;
 }
 
@@ -1366,7 +1374,9 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
     os_unfair_lock_unlock(&gLiveStateLock);
 
     if (!wantRestore && !wantDraft) {
-        AMEditorPerfDrainPendingScrubIfIdle();
+        if (!AMEditorPerfDrainPendingScrubIfIdleReturningDispatched()) {
+            AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(@"fence_noop");
+        }
         return;
     }
     if (snapOrigComp) {
@@ -1673,6 +1683,7 @@ static void AMEditorPerfScheduleDraftRestore(void) {
 
 static void AMEditorPerfClearWaitingPreRenderLocked(void) {
     gPreRenderWaitingForIdle = NO;
+    atomic_store(&gPreRenderWaitingForIdleFast, false);
     gPreRenderWaitSessionID = 0;
     gPreRenderWaitFgEpoch = 0;
     gPreRenderWaitScheduleSeq = 0;
@@ -1681,7 +1692,10 @@ static void AMEditorPerfClearWaitingPreRenderLocked(void) {
 
 static AMPreRenderWakeTicket AMEditorPerfConsumeWaitingPreRenderWakeLocked(uint64_t curFgEpoch) {
     AMPreRenderWakeTicket ticket = {NO, 0, 0, 0};
-    if (!gPreRenderWaitingForIdle) return ticket;
+    if (!gPreRenderWaitingForIdle) {
+        atomic_store(&gPreRenderWaitingForIdleFast, false);
+        return ticket;
+    }
 
     BOOL invalid = !atomic_load(&gAppInForeground) ||
                    (curFgEpoch != gPreRenderWaitFgEpoch) ||
@@ -1723,6 +1737,7 @@ static AMPreRenderWakeTicket AMEditorPerfConsumeWaitingPreRenderWakeLocked(uint6
     ticket.scheduleSeq = gPreRenderWaitScheduleSeq;
     // 一次性消费等待标志（保留 gPreRenderWaitRetryCount 受控上限，防止刷新帧产生无界重挂）
     gPreRenderWaitingForIdle = NO;
+    atomic_store(&gPreRenderWaitingForIdleFast, false);
     gPreRenderWaitSessionID = 0;
     gPreRenderWaitFgEpoch = 0;
     gPreRenderWaitScheduleSeq = 0;
@@ -1758,6 +1773,17 @@ static void AMEditorPerfDispatchPreRenderWakeTicket(AMPreRenderWakeTicket ticket
         AMEditorPerfTraceEvent(@"pre.wake", [NSString stringWithFormat:@"src=%@", sourceTag ?: @"?"]);
         AMEditorPerfSchedulePreRenderAfterIdleInternal(delaySec, YES);
     });
+}
+
+// 供不经过 AMEditorPerfCleanupRequest 的终结路径（单槽重放缓存命中 / 取消 / 失效）在热路径零锁开销下受控消费空闲等待意图
+static void AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(NSString *sourceTag) {
+    if (!atomic_load(&gPreRenderWaitingForIdleFast)) return;
+    os_unfair_lock_lock(&gLiveStateLock);
+    AMPreRenderWakeTicket preWake = AMEditorPerfConsumeWaitingPreRenderWakeLocked(atomic_load(&gAppForegroundEpoch));
+    os_unfair_lock_unlock(&gLiveStateLock);
+    if (preWake.shouldWake) {
+        AMEditorPerfDispatchPreRenderWakeTicket(preWake, 0.05, sourceTag);
+    }
 }
 
 static void AMEditorPerfCancelPreRender(void) {
@@ -1800,6 +1826,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
         AMEditorPerfClearWaitingPreRenderLocked();
     } else {
         gPreRenderWaitingForIdle = NO;
+        atomic_store(&gPreRenderWaitingForIdleFast, false);
         gPreRenderWaitSessionID = 0;
         gPreRenderWaitFgEpoch = 0;
         gPreRenderWaitScheduleSeq = 0;
@@ -1864,6 +1891,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                 !atomic_load(&gInteracting) &&
                 !atomic_load(&gEditingParameter)) {
                 gPreRenderWaitingForIdle = YES;
+                atomic_store(&gPreRenderWaitingForIdleFast, true);
                 gPreRenderWaitSessionID = boundSid;
                 gPreRenderWaitFgEpoch = schedFgEpoch;
                 gPreRenderWaitScheduleSeq = schedSeq;
@@ -2775,9 +2803,24 @@ static void AMEditorPerfExecuteBgRebuildResumeOnMain(AVPlayer * _Nullable player
         !atomic_load(&gEditorActive) ||
         atomic_load(&gExportActive) ||
         atomic_load(&gInteracting) ||
-        atomic_load(&gEditingParameter)) {
+        atomic_load(&gEditingParameter) ||
+        AMEditorPerfHasActiveUserGesture()) {
         return;
     }
+
+    double curNow = CMTimeGetSeconds(player.currentTime);
+    BOOL timeValid = isfinite(curNow) && curNow >= 0.0;
+    BOOL timeNearTarget = timeValid &&
+                          ((savedSec <= 0.10) ? (curNow <= 0.45) : (fabs(curNow - savedSec) <= 0.35));
+    // 严格区分重建 seek 成功、被取消/失败（seekFinished==NO）与 220ms fallback：
+    // 绝不将 seekFinished==NO 当作成功直接续播；若失败或位置偏离目标（含停在非零旧位置），
+    // 仅允许同一重建链路下最多 1 次有界精确重定位，并在 completion==YES 且时间验证通过后才续播！
+    BOOL needBoundedRetrySeek = (!fromFallback && !seekFinished) || !timeNearTarget;
+
+    BOOL shouldResumeNow = NO;
+    BOOL shouldIssueRetrySeek = NO;
+    BOOL shouldAbort = NO;
+    uint64_t retrySeq = 0;
 
     os_unfair_lock_lock(&gLiveStateLock);
     BOOL stillValid = (expectedSeq == gBgRebuildResumeSeq) &&
@@ -2789,35 +2832,95 @@ static void AMEditorPerfExecuteBgRebuildResumeOnMain(AVPlayer * _Nullable player
                       gUserWantsPlaying &&
                       (!fromFallback || !gBgRebuildSeekIntercepted);
     if (stillValid) {
-        gBgRebuildAwaitingSeek = NO;
-        gBgRebuildTargetItem = nil;
-        ++gBgRebuildResumeSeq;
-        gInternalAutoResuming = YES;
+        if (player.rate >= 0.01f) {
+            // 已经处于播放态：干净消费令牌，无需重复触发
+            AMEditorPerfCancelPendingBgRebuildResumeLocked();
+        } else if (needBoundedRetrySeek) {
+            if (gBgRebuildSeekRetryCount < 1 && isfinite(savedSec) && savedSec >= 0.0) {
+                gBgRebuildSeekRetryCount++;
+                gBgRebuildAwaitingSeek = NO;
+                gBgRebuildSeekIntercepted = YES;
+                gBgRebuildTargetItem = targetItem;
+                gBgRebuildTargetSec = savedSec;
+                retrySeq = ++gBgRebuildResumeSeq;
+                shouldIssueRetrySeek = YES;
+            } else {
+                // 有界重定位已耗尽仍失败或时间仍错位：彻底中止并撤回自动续播意图，绝不错位开播！
+                AMEditorPerfCancelPendingBgRebuildResumeLocked();
+                gUserWantsPlaying = NO;
+                gLastLivePlayRate = 0.0f;
+                atomic_store(&gUserWantsPlayingFast, false);
+                shouldAbort = YES;
+            }
+        } else {
+            gBgRebuildAwaitingSeek = NO;
+            gBgRebuildTargetItem = nil;
+            gBgRebuildSeekRetryCount = 0;
+            ++gBgRebuildResumeSeq;
+            gInternalAutoResuming = YES;
+            shouldResumeNow = YES;
+        }
     }
     os_unfair_lock_unlock(&gLiveStateLock);
+
     if (!stillValid) return;
 
-    if (player.rate < 0.01f) {
-        double curNow = CMTimeGetSeconds(player.currentTime);
-        if ((!isfinite(curNow) || curNow < 0.05) && savedSec > 0.25) {
-            CMTime restoreT = CMTimeMakeWithSeconds(savedSec, 600);
-            if (orig_AVPlayer_seekTol) {
-                orig_AVPlayer_seekTol(player, @selector(seekToTime:toleranceBefore:toleranceAfter:),
-                                     restoreT, kCMTimeZero, kCMTimeZero);
-            } else {
-                [player seekToTime:restoreT toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-            }
-        }
-        float targetRate = (isfinite(resumeRate) && resumeRate > 0.1f && resumeRate <= 4.0f) ? resumeRate : 1.0f;
-        atomic_fetch_add(&gStatBgRebuildResumed, 1);
-        [player setRate:targetRate];
-        AMEditorPerfTraceEvent(@"comp.bg_resumed",
-                               [NSString stringWithFormat:@"saved=%.2f fin=%d fb=%d rate=%.2f",
-                                savedSec, seekFinished ? 1 : 0, fromFallback ? 1 : 0, targetRate]);
+    if (shouldAbort) {
+        AMEditorPerfTraceEvent(@"comp.bg_seek_abort",
+                               [NSString stringWithFormat:@"saved=%.2f cur=%.2f fin=%d fb=%d",
+                                savedSec, timeValid ? curNow : -1.0, seekFinished ? 1 : 0, fromFallback ? 1 : 0]);
+        return;
     }
-    os_unfair_lock_lock(&gLiveStateLock);
-    gInternalAutoResuming = NO;
-    os_unfair_lock_unlock(&gLiveStateLock);
+
+    if (shouldIssueRetrySeek) {
+        AMEditorPerfTraceEvent(@"comp.bg_seek_retry",
+                               [NSString stringWithFormat:@"saved=%.2f cur=%.2f fin=%d fb=%d",
+                                savedSec, timeValid ? curNow : -1.0, seekFinished ? 1 : 0, fromFallback ? 1 : 0]);
+        CMTime restoreT = CMTimeMakeWithSeconds(savedSec, 600);
+        __weak AVPlayer *weakPlayer = player;
+        __weak AVPlayerItem *weakItem = targetItem;
+        void (^retryCompletion)(BOOL) = ^(BOOL retryFinished) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                AMEditorPerfExecuteBgRebuildResumeOnMain(
+                    weakPlayer, weakItem, retrySeq, expectedSid, expectedFgEpoch,
+                    resumeRate, savedSec, retryFinished, NO);
+            });
+        };
+        os_unfair_lock_lock(&gLiveStateLock);
+        gBgRebuildInternalSeeking = YES;
+        os_unfair_lock_unlock(&gLiveStateLock);
+        if (orig_AVPlayer_seekTolComp) {
+            orig_AVPlayer_seekTolComp(player,
+                                      @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
+                                      restoreT, kCMTimeZero, kCMTimeZero, retryCompletion);
+        } else if (orig_AVPlayer_seekComp) {
+            orig_AVPlayer_seekComp(player, @selector(seekToTime:completionHandler:), restoreT, retryCompletion);
+        } else {
+            [player seekToTime:restoreT
+               toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero
+             completionHandler:retryCompletion];
+        }
+        os_unfair_lock_lock(&gLiveStateLock);
+        gBgRebuildInternalSeeking = NO;
+        os_unfair_lock_unlock(&gLiveStateLock);
+        return;
+    }
+
+    if (shouldResumeNow) {
+        if (player.rate < 0.01f) {
+            float targetRate = (isfinite(resumeRate) && resumeRate > 0.1f && resumeRate <= 4.0f) ? resumeRate : 1.0f;
+            atomic_fetch_add(&gStatBgRebuildResumed, 1);
+            [player setRate:targetRate];
+            AMEditorPerfTraceEvent(@"comp.bg_resumed",
+                                   [NSString stringWithFormat:@"saved=%.2f cur=%.2f fin=%d fb=%d rate=%.2f",
+                                    savedSec, timeValid ? curNow : -1.0, seekFinished ? 1 : 0, fromFallback ? 1 : 0, targetRate]);
+        }
+        os_unfair_lock_lock(&gLiveStateLock);
+        gInternalAutoResuming = NO;
+        os_unfair_lock_unlock(&gLiveStateLock);
+    }
 }
 
 static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
@@ -2877,6 +2980,7 @@ static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
                 resumeSeq = ++gBgRebuildResumeSeq;
                 gBgRebuildAwaitingSeek = YES;
                 gBgRebuildSeekIntercepted = NO;
+                gBgRebuildSeekRetryCount = 0;
                 gBgRebuildTargetItem = item;
                 gBgRebuildTargetSec = candSec;
                 gBgRebuildResumeRate = (candRate > 0.1f && candRate <= 4.0f) ? candRate : 1.0f;
@@ -3263,7 +3367,24 @@ static void AMEditorPerfTraceLiveSeek(AVPlayer *player, NSString *apiTag, CMTime
                             apiTag ?: @"?", targetSec, curBefore, NSThread.isMainThread ? 1 : 0, bgWrapped ? 1 : 0]);
 }
 
+static void AMEditorPerfOnExternalSeekObserved(AVPlayer *player) {
+    if (!player) return;
+    os_unfair_lock_lock(&gLiveStateLock);
+    if (gLivePlayer == player && !gBgRebuildInternalSeeking &&
+        (gBgRebuildAwaitingSeek || gBgRebuildTargetItem != nil)) {
+        // 外部发起新的 seek 抢占：立即作废正在等待或重定位中的后台重建续播令牌，尊重最新定位意图！
+        AMEditorPerfCancelPendingBgRebuildResumeLocked();
+        if (player.rate < 0.01f) {
+            gUserWantsPlaying = NO;
+            gLastLivePlayRate = 0.0f;
+            atomic_store(&gUserWantsPlayingFast, false);
+        }
+    }
+    os_unfair_lock_unlock(&gLiveStateLock);
+}
+
 static void hooked_AVPlayer_seek(id self, SEL _cmd, CMTime time) {
+    AMEditorPerfOnExternalSeekObserved((AVPlayer *)self);
     AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"s0", time, NO);
     if (orig_AVPlayer_seek) {
         orig_AVPlayer_seek(self, _cmd, time);
@@ -3272,6 +3393,9 @@ static void hooked_AVPlayer_seek(id self, SEL _cmd, CMTime time) {
 
 static void hooked_AVPlayer_seekComp(id self, SEL _cmd, CMTime time, void (^completionHandler)(BOOL)) {
     void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild((AVPlayer *)self, time, completionHandler);
+    if (!wrapped) {
+        AMEditorPerfOnExternalSeekObserved((AVPlayer *)self);
+    }
     AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"sc", time, wrapped != nil);
     if (orig_AVPlayer_seekComp) {
         orig_AVPlayer_seekComp(self, _cmd, time, wrapped ?: completionHandler);
@@ -3280,6 +3404,7 @@ static void hooked_AVPlayer_seekComp(id self, SEL _cmd, CMTime time, void (^comp
 
 static void hooked_AVPlayer_seekTol(id self, SEL _cmd, CMTime time, CMTime tolBefore, CMTime tolAfter) {
     AVPlayer *player = (AVPlayer *)self;
+    AMEditorPerfOnExternalSeekObserved(player);
     AMEditorPerfTraceLiveSeek(player, @"st", time, NO);
     if (CMTIME_COMPARE_INLINE(tolBefore, ==, kCMTimeZero) &&
         CMTIME_COMPARE_INLINE(tolAfter, ==, kCMTimeZero)) {
@@ -3296,6 +3421,9 @@ static void hooked_AVPlayer_seekTolComp(id self, SEL _cmd, CMTime time, CMTime t
                                         void (^completionHandler)(BOOL)) {
     AVPlayer *player = (AVPlayer *)self;
     void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild(player, time, completionHandler);
+    if (!wrapped) {
+        AMEditorPerfOnExternalSeekObserved(player);
+    }
     AMEditorPerfTraceLiveSeek(player, @"stc", time, wrapped != nil);
     void (^effectiveComp)(BOOL) = wrapped ?: completionHandler;
     if (!wrapped &&
@@ -3716,6 +3844,7 @@ static void AMEditorPerfDispatchRequestToNative(id compositor, SEL sel,
         } else {
             [request finishCancelledRequest];
         }
+        AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(@"dispatch_cancel_self");
         return;
     }
     if (superseded && superseded != request) {
@@ -3883,6 +4012,7 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
             } else {
                 [request finishCancelledRequest];
             }
+            AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(@"replay_cancel_owner");
             return;
         }
         orig_AMCompositor_startRequest(self, _cmd, request);
@@ -3910,6 +4040,7 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
             } else {
                 [request finishCancelledRequest];
             }
+            AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(@"replay_cancel_stale");
             return;
         }
     }
@@ -3949,6 +4080,7 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
                         [request finishWithComposedVideoFrame:outBuf];
                     }
                     CVPixelBufferRelease(outBuf);
+                    AMEditorPerfMaybeWakeWaitingPreRenderIfIdle(existingIngress ? @"replay_cache_hit" : @"cache_hit");
                     AMEditorPerfMaybeReportTelemetry();
                     return;
                 }
@@ -4514,6 +4646,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v12 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v13 installed (Build 865)");
     });
 }
