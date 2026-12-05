@@ -1556,6 +1556,10 @@ static void test_audit_01c_cross_project_ownership_isolation(void) {
     AMEditorPerfSafeHook(AuditMockPlayerItem.class, @selector(setVideoComposition:),
                          (IMP)hooked_AVPlayerItem_setVideoComp, (IMP *)&orig_AVPlayerItem_setVideoComp);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -2389,6 +2393,10 @@ static void test_v10_adaptive_playback_scale_and_quality_upgrade(void) {
 // associated objects on real iOS. Verify v11 preserves ownership and commits pre-rendered HD frames into gFrameCache,
 // while STILL blocking export (gExportActive) and cross-session stale instructions!
 static void test_v11_prerender_copy_preserves_ownership_and_stores_frames(void) {
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -2527,6 +2535,10 @@ static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
     AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:),
                          (IMP)hooked_AVPlayer_seekTol, (IMP *)&orig_AVPlayer_seekTol);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -2699,6 +2711,10 @@ static void test_v12_prerender_idle_wake_after_late_frame_and_cancellations(void
     AMEditorPerfSafeHook(_TtC12AlightMotion12AMCompositor.class, @selector(startVideoCompositionRequest:),
                          (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -2934,6 +2950,10 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
                          (IMP)hooked_AVPlayer_seekTolComp, (IMP *)&orig_AVPlayer_seekTolComp);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -3112,6 +3132,10 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     AMEditorPerfSafeHook(_TtC12AlightMotion12AMCompositor.class, @selector(startVideoCompositionRequest:),
                          (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -3312,6 +3336,10 @@ static void test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(void) {
     AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
                          (IMP)hooked_AVPlayer_seekTolComp, (IMP *)&orig_AVPlayer_seekTolComp);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -3544,6 +3572,10 @@ static void test_v15_first_seek_claim_preempt_all_completion_apis(void) {
     AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
                          (IMP)hooked_AVPlayer_seekTolComp, (IMP *)&orig_AVPlayer_seekTolComp);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -3870,6 +3902,10 @@ static NSProcessInfoThermalState auditThermalStateOverrideFn(void) {
 static void test_v15_thermal_critical_prerender_cap_and_cancellations(void) {
     gAuditThermalStateOverride = auditThermalStateOverrideFn;
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
@@ -3983,12 +4019,17 @@ static void test_v16_defer_local_duration_during_playback_and_flush(void) {
     AMEditorPerfSafeHook(gClsShareVC, @selector(viewDidDisappear:),
                          (IMP)hooked_ShareVC_viewDidDisappear, (IMP *)&orig_ShareVC_viewDidDisappear);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
 
+    NSObject *nav = [NSObject new];
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
-    vc.navigationController = [NSObject new];
+    vc.navigationController = nav;
     UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
     vc.view = root;
     [vc viewWillAppear:NO];
@@ -4117,13 +4158,18 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
                          (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
 
+    NSObject *nav2 = [NSObject new];
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
-    vc.navigationController = [NSObject new];
+    vc.navigationController = nav2;
     UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
     vc.view = root;
     [vc viewWillAppear:NO];
@@ -4160,7 +4206,10 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     AuditMockPlayerItem *item2 = [[AuditMockPlayerItem alloc] initWithAsset:asset];
     item2.videoComposition = comp2;
     item2.status = 0; // simulate AVPlayerItemStatusUnknown right after replace
-    player.mockSeekUpdatesTime = NO; // cur stays 0.00 until item becomes ReadyToPlay
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = YES;
+    player.nextSeekUpdatesTime = NO; // cur stays 0.00 until item becomes ReadyToPlay
+    player.nextSeekConsumeOnce = YES;
     int retrySeekBefore = player.seekTolCompCalls;
 
     dispatch_semaphore_t bgDone = dispatch_semaphore_create(0);
@@ -4187,7 +4236,10 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     AuditMockPlayerItem *item3 = [[AuditMockPlayerItem alloc] initWithAsset:asset];
     item3.videoComposition = comp2;
     item3.status = 1;
-    player.mockSeekUpdatesTime = NO;
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = YES;
+    player.nextSeekUpdatesTime = NO;
+    player.nextSeekConsumeOnce = YES;
     int retryBeforeC = player.seekTolCompCalls;
     dispatch_semaphore_t bgDone2 = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4198,7 +4250,6 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
         dispatch_semaphore_signal(bgDone2);
     });
     dispatch_semaphore_wait(bgDone2, DISPATCH_TIME_FOREVER);
-    player.mockSeekUpdatesTime = YES;
     drainMainRunLoop(0.12);
     assert(player.seekTolCompCalls == retryBeforeC + 1);
     assert(player.rate >= 0.99f);
@@ -4270,10 +4321,13 @@ static void test_v16_project_fingerprint_cache_retention_and_invalidation(void) 
         return a;
     };
 
+    NSMutableArray *navKeepers = [NSMutableArray array];
     void (^enterProject)(_TtC12AlightMotion13ProjectEditVC **, AuditMockPlayer **, NSString *, double, CGSize) =
         ^(_TtC12AlightMotion13ProjectEditVC **vcOut, AuditMockPlayer **pOut, NSString *mPath, double sec, CGSize rsz) {
+            NSObject *navObj = [NSObject new];
+            [navKeepers addObject:navObj];
             _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
-            vc.navigationController = [NSObject new];
+            vc.navigationController = navObj;
             UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
             vc.view = root;
             [vc viewWillAppear:NO];
@@ -4314,6 +4368,10 @@ static void test_v16_project_fingerprint_cache_retention_and_invalidation(void) 
         }
     };
 
+    gLastExplicitEditAt = 0;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);

@@ -1451,7 +1451,7 @@ static NSUInteger AMEditorPerfApplyRestoredSnapshotLocked(AMParkedFrameSnapshot 
     if (expectedDur > 0.1 && snap.duration > 0.1 && fabs(snap.duration - expectedDur) > 0.20) return 0;
 
     NSUInteger restored = 0;
-    uint64_t budget = AMEditorPerfCurrentCacheBudget();
+    uint64_t budget = AMEditorPerfCurrentCacheBudgetBytes();
     for (NSNumber *key in snap.frames) {
         if (gFrameCache[key] != nil) continue; // 绝不覆盖当前会话刚刚新渲染的帧
         AMCachedPreviewFrame *src = snap.frames[key];
