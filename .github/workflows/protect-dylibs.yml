@@ -35,16 +35,17 @@ jobs:
           npm test
       - name: Source selection regression checks
         run: python3 -m unittest discover -s protection -p 'test_*.py' -v
-      - name: Test cloud effect, export, import replay and crash reporter contracts
+      - name: Test cloud effect, export, import replay, startup skip and crash reporter contracts
         run: |
           python3 -m unittest discover -s tests -p 'test_cloud_plugin_content.py' -v
           python3 -m unittest discover -s tests -p 'test_project_package_completeness.py' -v
           python3 -m unittest discover -s tests -p 'test_import_failure_replay.py' -v
           python3 -m unittest discover -s tests -p 'test_crash_reporter_source.py' -v
+          python3 -m unittest discover -s tests -p 'test_startup_paywall_skip.py' -v
       - name: Build the unchanged baseline
         working-directory: AMProjExport
         run: |
-          make AMProjExport.dylib AMHomeUI.dylib RELEASE_CODE=186 CLIENT_BUILD_ID="${GITHUB_SHA:0:7}" CLIENT_RELEASE_DATE=20261205
+          make AMProjExport.dylib AMHomeUI.dylib RELEASE_CODE=187 CLIENT_BUILD_ID="${GITHUB_SHA:0:7}" CLIENT_RELEASE_DATE=20261205
           mkdir -p ../protected-build/baseline
           cp AMProjExport.dylib AMHomeUI.dylib ../protected-build/baseline/
       - name: Build protected copies from original sources
@@ -53,7 +54,7 @@ jobs:
           AM_PROTECTION_OUTPUT: ${{ github.workspace }}/protected-build/sources
         run: |
           rm AMProjExport.dylib AMHomeUI.dylib
-          make AMProjExport.dylib AMHomeUI.dylib CC='python3 ../protection/clang_wrapper.py' RELEASE_CODE=186 CLIENT_BUILD_ID="${GITHUB_SHA:0:7}" CLIENT_RELEASE_DATE=20261205
+          make AMProjExport.dylib AMHomeUI.dylib CC='python3 ../protection/clang_wrapper.py' RELEASE_CODE=187 CLIENT_BUILD_ID="${GITHUB_SHA:0:7}" CLIENT_RELEASE_DATE=20261205
           mkdir -p ../protected-build/release
           cp AMProjExport.dylib AMHomeUI.dylib ../protected-build/release/
           python3 ../protection/verify_sources.py ../protected-build/sources
