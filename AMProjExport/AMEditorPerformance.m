@@ -329,6 +329,9 @@ static double gBgRebuildTargetSec = 0.0;
 static float gBgRebuildResumeRate = 1.0f;
 static uint64_t gBgRebuildSessionID = 0;
 static uint64_t gBgRebuildFgEpoch = 0;
+static pthread_t gBgRebuildOriginThread;
+static BOOL gBgRebuildHasOriginThread = NO;
+static CFTimeInterval gBgRebuildMatchedAt = 0;
 static int gBgRebuildSeekRetryCount = 0;
 static BOOL gBgRebuildInternalSeeking = NO;
 static BOOL gBgRebuildInOrigCompletion = NO;
@@ -1237,6 +1240,8 @@ static void AMEditorPerfCancelPendingBgRebuildResumeLocked(void) {
     gBgRebuildTargetSec = 0.0;
     gBgRebuildSessionID = 0;
     gBgRebuildFgEpoch = 0;
+    gBgRebuildHasOriginThread = NO;
+    gBgRebuildMatchedAt = 0;
     gBgRebuildSeekRetryCount = 0;
     ++gBgRebuildResumeSeq;
 }
@@ -3012,6 +3017,9 @@ static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
                 gBgRebuildResumeRate = (candRate > 0.1f && candRate <= 4.0f) ? candRate : 1.0f;
                 gBgRebuildSessionID = sid;
                 gBgRebuildFgEpoch = fgEpoch;
+                gBgRebuildOriginThread = pthread_self();
+                gBgRebuildHasOriginThread = YES;
+                gBgRebuildMatchedAt = now;
                 gLastBgRebuildPlayheadSec = candSec;
                 gConsecutiveBgRebuildResumes++;
                 attemptNum = gConsecutiveBgRebuildResumes;
@@ -3321,6 +3329,18 @@ static BOOL AMEditorPerfPrepareScrubSeek(AVPlayer *player, CMTime time, CMTime *
 static void (^ _Nullable AMEditorPerfWrapSeekCompletionIfBgRebuild(AVPlayer *player,
                                                                    CMTime time,
                                                                    void (^ _Nullable completionHandler)(BOOL)))(BOOL) {
+    // Build 865 SceneComp.updateComp (0x21cdd4) 首次重建定位严格来源门禁：
+    // 1) 仅由 seekToTime:completionHandler:（api=sc）发起，且必带非空 completionHandler (0x21eca4)；
+    // 2) 必须在与 pause -> replaceCurrentItem 同一条后台串行线程 (!isMainThread) 紧随触发（<= 0.15s）；
+    // 3) 目标时间有效、贴近换项前播放头（<= 0.50s）且拒绝把远离起点的外部 seek(0) 误认领为重建定位；
+    // 4) 会话、前台纪元、目标 item、非交互/非导出状态完全匹配。
+    // 任何不满足门禁的外部带回调 seek 一律返回 nil，立即交由 AMEditorPerfOnExternalSeekObserved 作废旧恢复！
+    if (!player || !completionHandler || NSThread.isMainThread) return nil;
+    double seekTargetSec = CMTimeGetSeconds(time);
+    if (!isfinite(seekTargetSec) || seekTargetSec < 0.0) return nil;
+
+    CFTimeInterval now = CACurrentMediaTime();
+    uint64_t curFgEpoch = atomic_load(&gAppForegroundEpoch);
     BOOL shouldWrap = NO;
     uint64_t resumeSeq = 0;
     uint64_t resumeSid = 0;
@@ -3330,33 +3350,42 @@ static void (^ _Nullable AMEditorPerfWrapSeekCompletionIfBgRebuild(AVPlayer *pla
     AVPlayerItem *targetItem = nil;
 
     os_unfair_lock_lock(&gLiveStateLock);
+    BOOL nearSavedTarget = (fabs(seekTargetSec - gBgRebuildTargetSec) <= 0.50) &&
+                           !(seekTargetSec < 0.05 && gBgRebuildTargetSec > 0.15);
     if (gLivePlayer == player &&
         gBgRebuildAwaitingSeek &&
+        gBgRebuildHasOriginThread &&
+        pthread_equal(pthread_self(), gBgRebuildOriginThread) &&
+        (now - gBgRebuildMatchedAt >= 0.0) &&
+        (now - gBgRebuildMatchedAt <= 0.15) &&
         gBgRebuildTargetItem != nil &&
-        gBgRebuildTargetItem == gLivePlayerItem) {
+        gBgRebuildTargetItem == gLivePlayerItem &&
+        player.currentItem == gBgRebuildTargetItem &&
+        gBgRebuildSessionID != 0 &&
+        gBgRebuildSessionID == gActiveProjectSessionID &&
+        gBgRebuildSessionID == gLiveBoundSessionID &&
+        gBgRebuildFgEpoch == curFgEpoch &&
+        atomic_load(&gAppInForeground) &&
+        atomic_load(&gEditorActive) &&
+        !atomic_load(&gExportActive) &&
+        !atomic_load(&gInteracting) &&
+        !atomic_load(&gEditingParameter) &&
+        nearSavedTarget) {
         shouldWrap = YES;
         gBgRebuildAwaitingSeek = NO;
         gBgRebuildSeekIntercepted = YES;
+        gBgRebuildTargetSec = seekTargetSec;
         resumeSeq = gBgRebuildResumeSeq;
         resumeSid = gBgRebuildSessionID;
         resumeFgEpoch = gBgRebuildFgEpoch;
         resumeRate = gBgRebuildResumeRate;
-        savedSec = gBgRebuildTargetSec;
+        savedSec = seekTargetSec;
         targetItem = gBgRebuildTargetItem;
     }
     os_unfair_lock_unlock(&gLiveStateLock);
 
     if (!shouldWrap) return nil;
 
-    double seekTargetSec = CMTimeGetSeconds(time);
-    if (isfinite(seekTargetSec) && seekTargetSec > 0.05) {
-        savedSec = seekTargetSec;
-        os_unfair_lock_lock(&gLiveStateLock);
-        if (gBgRebuildResumeSeq == resumeSeq && gBgRebuildTargetItem == targetItem) {
-            gBgRebuildTargetSec = seekTargetSec;
-        }
-        os_unfair_lock_unlock(&gLiveStateLock);
-    }
     __weak AVPlayer *weakPlayer = player;
     __weak AVPlayerItem *weakItem = targetItem;
     void (^origHandler)(BOOL) = [completionHandler copy];
@@ -3511,26 +3540,23 @@ static void hooked_AVPlayer_seekTol(id self, SEL _cmd, CMTime time, CMTime tolBe
 static void hooked_AVPlayer_seekTolComp(id self, SEL _cmd, CMTime time, CMTime tolBefore, CMTime tolAfter,
                                         void (^completionHandler)(BOOL)) {
     AVPlayer *player = (AVPlayer *)self;
-    void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild(player, time, completionHandler);
-    BOOL bgSnap = NO;
-    if (!wrapped) {
-        bgSnap = AMEditorPerfOnExternalSeekObserved(player, time);
-    }
-    AMEditorPerfTraceLiveSeek(player, @"stc", time, wrapped != nil, bgSnap);
-    void (^effectiveComp)(BOOL) = wrapped ?: completionHandler;
-    if (!wrapped &&
+    // Build 865 SceneComp.updateComp 从不通过 seekToTime:toleranceBefore:toleranceAfter:completionHandler: 发起首次重建 seek；
+    // 该 API 直接走外部定位/同回调帧对齐校验，杜绝外部带容差回调 seek 抢占认领 gBgRebuildAwaitingSeek！
+    BOOL bgSnap = AMEditorPerfOnExternalSeekObserved(player, time);
+    AMEditorPerfTraceLiveSeek(player, @"stc", time, NO, bgSnap);
+    if (!bgSnap &&
         CMTIME_COMPARE_INLINE(tolBefore, ==, kCMTimeZero) &&
         CMTIME_COMPARE_INLINE(tolAfter, ==, kCMTimeZero)) {
         CMTime scrubTol = kCMTimeZero;
         if (AMEditorPerfPrepareScrubSeek(player, time, &scrubTol)) {
             if (orig_AVPlayer_seekTolComp) {
-                orig_AVPlayer_seekTolComp(self, _cmd, time, scrubTol, scrubTol, effectiveComp);
+                orig_AVPlayer_seekTolComp(self, _cmd, time, scrubTol, scrubTol, completionHandler);
             }
             return;
         }
     }
     if (orig_AVPlayer_seekTolComp) {
-        orig_AVPlayer_seekTolComp(self, _cmd, time, tolBefore, tolAfter, effectiveComp);
+        orig_AVPlayer_seekTolComp(self, _cmd, time, tolBefore, tolAfter, completionHandler);
     }
 }
 
@@ -4740,6 +4766,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v14 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v15 installed (Build 865)");
     });
 }

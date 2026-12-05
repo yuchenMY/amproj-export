@@ -705,6 +705,8 @@ NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPla
 
 static _Atomic int gAuditPreRenderGenInitCount = 0;
 static _Atomic int gAuditPreRenderCopyCallCount = 0;
+static _Atomic BOOL gAuditPreRenderReturnValidCGImage = false;
+static void (^gAuditPreRenderCopyObserver)(int copyIdx) = nil;
 
 @implementation AVAssetImageGenerator
 - (instancetype)initWithAsset:(AVAsset *)a {
@@ -714,7 +716,18 @@ static _Atomic int gAuditPreRenderCopyCallCount = 0;
 }
 - (CGImageRef)copyCGImageAtTime:(CMTime)t actualTime:(CMTime *)at error:(NSError **)e {
     (void)t; (void)at; (void)e;
-    atomic_fetch_add(&gAuditPreRenderCopyCallCount, 1);
+    int idx = atomic_fetch_add(&gAuditPreRenderCopyCallCount, 1) + 1;
+    void (^obs)(int) = gAuditPreRenderCopyObserver;
+    if (obs) obs(idx);
+    if (atomic_load(&gAuditPreRenderReturnValidCGImage)) {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        uint32_t px = 0xFFFFFFFF;
+        CGContextRef ctx = CGBitmapContextCreate(&px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast);
+        CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+        if (ctx) CGContextRelease(ctx);
+        if (cs) CGColorSpaceRelease(cs);
+        return img;
+    }
     return NULL;
 }
 - (void)cancelAllCGImageGeneration {}
@@ -2556,7 +2569,7 @@ static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:item3];
-        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:^(BOOL fin) { (void)fin; }];
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -2587,7 +2600,7 @@ static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:itemEnd];
-        [player seekToTime:CMTimeMakeWithSeconds(19.90, 600) completionHandler:nil];
+        [player seekToTime:CMTimeMakeWithSeconds(19.90, 600) completionHandler:^(BOOL fin) { (void)fin; }];
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -2609,7 +2622,7 @@ static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             [player setRate:0.0f];
             [player replaceCurrentItemWithPlayerItem:itI];
-            [player seekToTime:CMTimeMakeWithSeconds(8.00, 600) completionHandler:nil];
+            [player seekToTime:CMTimeMakeWithSeconds(8.00, 600) completionHandler:^(BOOL fin) { (void)fin; }];
             dispatch_semaphore_signal(sem);
         });
         assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -2925,7 +2938,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:it1A];
-        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:^(BOOL fin) { (void)fin; }];
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -2951,7 +2964,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:it1B];
-        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:^(BOOL fin) { (void)fin; }];
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -2976,7 +2989,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:it2];
-        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:^(BOOL fin) { (void)fin; }];
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -3003,7 +3016,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [player setRate:0.0f];
         [player replaceCurrentItemWithPlayerItem:it3];
-        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:^(BOOL fin) { (void)fin; }];
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -3465,6 +3478,448 @@ static void test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(void) {
     printf("PASS [V14-ORIG-COMP-SNAP-RAPID]: Orig completion frame-snap seek allowed (inline+delayed); jump/cross-thread preempt cancelled; 8 rapid cuts resumed & in-place breaker intact\n");
 }
 
+// [V15-FIRST-SEEK-CLAIM-PREEMPT]: Verifies strict first-seek provenance gate in AMEditorPerfWrapSeekCompletionIfBgRebuild:
+// After bg pause + replace establishes gBgRebuildAwaitingSeek=YES (BEFORE native SceneComp seek arrives),
+// ANY external completion-bearing seek across BOTH completion APIs (api=sc & api=stc), target=0 or non-zero,
+// nil or non-nil completionHandler, main thread / different bg thread / same bg thread mismatch MUST NOT be claimed,
+// MUST immediately cancel pending bg rebuild, NEVER retry-seek back to old savedSec, and NEVER auto-resume!
+static void test_v15_first_seek_claim_preempt_all_completion_apis(void) {
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(replaceCurrentItemWithPlayerItem:),
+                         (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:),
+                         (IMP)hooked_AVPlayer_seek, (IMP *)&orig_AVPlayer_seek);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekComp, (IMP *)&orig_AVPlayer_seekComp);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:),
+                         (IMP)hooked_AVPlayer_seekTol, (IMP *)&orig_AVPlayer_seekTol);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekTolComp, (IMP *)&orig_AVPlayer_seekTolComp);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+    gAuditActiveGestureOverride = NULL;
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    AuditMockPlayerItem *(^makeItem)(NSString *) = ^AuditMockPlayerItem *(NSString *path) {
+        _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+        AVMutableVideoComposition *mc = [AVMutableVideoComposition videoComposition];
+        mc.renderSize = CGSizeMake(1080, 1920);
+        mc.frameDuration = CMTimeMake(1, 30);
+        mc.instructions = @[ins];
+        AuditMockPlayerItem *it = [[AuditMockPlayerItem alloc] initWithAsset:
+            [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil]];
+        it.mockComp = mc;
+        return it;
+    };
+
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.resetTimeOnReplace = YES;
+    player.replaceResetToSec = 0.0;
+    player.mockCurrentSec = 3.89;
+    player.mockItem = makeItem(@"/tmp/v15_init.mp4");
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_queue_t bgOriginQ = dispatch_queue_create("com.amproj.audit.v15.origin", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t otherBgQ = dispatch_queue_create("com.amproj.audit.v15.other", DISPATCH_QUEUE_SERIAL);
+
+    // Helper: establish gBgRebuildAwaitingSeek=YES on bgOriginQ without issuing native seek yet
+    void (^enterAwaitingRebuild)(double, NSString *, pthread_t *) = ^(double startSec, NSString *tag, pthread_t *originOut) {
+        player.nextSeekCustomEnabled = NO;
+        player.mockCurrentSec = startSec;
+        [player setRate:1.0f];
+        assert(player.rate > 0.9f);
+        AuditMockPlayerItem *it = makeItem([NSString stringWithFormat:@"/tmp/v15_%@.mp4", tag]);
+        dispatch_async(bgOriginQ, ^{
+            if (originOut) *originOut = pthread_self();
+            [player setRate:0.0f];
+            [player replaceCurrentItemWithPlayerItem:it];
+            dispatch_semaphore_signal(sem);
+        });
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+        os_unfair_lock_lock(&gLiveStateLock);
+        assert(gBgRebuildAwaitingSeek == YES);
+        assert(gUserWantsPlaying == YES);
+        os_unfair_lock_unlock(&gLiveStateLock);
+    };
+
+    // --- 1. api=sc, main thread, target=0.00, completion=nil (exact audit scenario!) ---
+    enterAwaitingRebuild(3.89, @"sc_main_0_nil", NULL);
+    int retryB = player.seekTolCompCalls;
+    uint64_t recB = atomic_load(&gStatBgRebuildResumed);
+    [player seekToTime:kCMTimeZero completionHandler:nil];
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gBgRebuildAwaitingSeek == NO);
+    assert(gBgRebuildTargetItem == nil);
+    assert(gUserWantsPlaying == NO);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    drainMainRunLoop(0.28); // past 220ms fallback timer!
+    assert(player.seekTolCompCalls == retryB);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(fabs(player.mockCurrentSec - 0.00) < 0.05);
+
+    // --- 2. api=sc, main thread, target=0.00, completion=non-nil ---
+    enterAwaitingRebuild(3.89, @"sc_main_0_nonnil", NULL);
+    retryB = player.seekTolCompCalls;
+    recB = atomic_load(&gStatBgRebuildResumed);
+    __block BOOL extCb2 = NO;
+    [player seekToTime:kCMTimeZero completionHandler:^(BOOL fin) { (void)fin; extCb2 = YES; }];
+    drainMainRunLoop(0.28);
+    assert(extCb2 == YES);
+    assert(player.seekTolCompCalls == retryB);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 0.00) < 0.05);
+
+    // --- 3. api=sc, main thread, non-zero target=3.92 (even within 0.50s of savedSec!), completion=non-nil ---
+    enterAwaitingRebuild(3.89, @"sc_main_near_nonnil", NULL);
+    recB = atomic_load(&gStatBgRebuildResumed);
+    __block BOOL extCb3 = NO;
+    [player seekToTime:CMTimeMakeWithSeconds(3.92, 600) completionHandler:^(BOOL fin) { (void)fin; extCb3 = YES; }];
+    drainMainRunLoop(0.28);
+    assert(extCb3 == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 3.92) < 0.05);
+
+    // --- 4. api=sc, DIFFERENT background thread, non-zero near target=3.90, completion=non-nil ---
+    // Keep the exact origin pthread occupied inside its own block while otherBgQ runs so distinct pthread is 100% guaranteed!
+    player.nextSeekCustomEnabled = NO;
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    assert(player.rate > 0.9f);
+    recB = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it4 = makeItem(@"/tmp/v15_sc_otherbg_near_nonnil.mp4");
+    dispatch_semaphore_t originReady4 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t originHold4 = dispatch_semaphore_create(0);
+    __block pthread_t originThread4;
+    dispatch_async(bgOriginQ, ^{
+        originThread4 = pthread_self();
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it4];
+        dispatch_semaphore_signal(originReady4);
+        dispatch_semaphore_wait(originHold4, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    });
+    assert(dispatch_semaphore_wait(originReady4, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gBgRebuildAwaitingSeek == YES);
+    assert(gUserWantsPlaying == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    __block BOOL extCb4 = NO;
+    __block BOOL distinctThread4 = NO;
+    dispatch_async(otherBgQ, ^{
+        distinctThread4 = !pthread_equal(pthread_self(), originThread4);
+        [player seekToTime:CMTimeMakeWithSeconds(3.90, 600) completionHandler:^(BOOL fin) { (void)fin; extCb4 = YES; }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    dispatch_semaphore_signal(originHold4);
+    drainMainRunLoop(0.28);
+    assert(distinctThread4 == YES);
+    assert(extCb4 == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 3.90) < 0.05);
+
+    // --- 5A/B/C/D. api=sc on SAME bg thread with invalid completion=nil / target=0 / far target / near-0 target=0 ---
+    // 5A: same bg thread + exact target 3.89 + completion=nil -> MUST cancel!
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    recB = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it5A = makeItem(@"/tmp/v15_5a.mp4");
+    dispatch_async(bgOriginQ, ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it5A];
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.28);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+
+    // 5B: same bg thread + target=0.00 (vs saved 3.89) + non-nil completion -> MUST cancel & stay at 0.00!
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    retryB = player.seekTolCompCalls;
+    recB = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it5B = makeItem(@"/tmp/v15_5b.mp4");
+    dispatch_async(bgOriginQ, ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it5B];
+        [player seekToTime:kCMTimeZero completionHandler:^(BOOL fin) { (void)fin; }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.28);
+    assert(player.seekTolCompCalls == retryB);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(fabs(player.mockCurrentSec - 0.00) < 0.05);
+
+    // 5C: same bg thread + non-zero far target 1.20 (vs saved 3.89) + non-nil completion -> MUST cancel & stay at 1.20!
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    recB = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it5C = makeItem(@"/tmp/v15_5c.mp4");
+    dispatch_async(bgOriginQ, ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it5C];
+        [player seekToTime:CMTimeMakeWithSeconds(1.20, 600) completionHandler:^(BOOL fin) { (void)fin; }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.28);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(fabs(player.mockCurrentSec - 1.20) < 0.05);
+
+    // 5D: saved=0.30 (within 0.50 of 0), same bg thread + target=0.00 + non-nil completion -> MUST cancel & stay at 0.00!
+    player.mockCurrentSec = 0.30;
+    [player setRate:1.0f];
+    recB = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it5D = makeItem(@"/tmp/v15_5d.mp4");
+    dispatch_async(bgOriginQ, ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it5D];
+        [player seekToTime:kCMTimeZero completionHandler:^(BOOL fin) { (void)fin; }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.28);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(fabs(player.mockCurrentSec - 0.00) < 0.05);
+
+    // --- 6A/B/C. api=stc (seekToTime:toleranceBefore:toleranceAfter:completionHandler:) ---
+    // 6A: main thread, target=0.00, nil completion -> MUST cancel & stay at 0.00!
+    enterAwaitingRebuild(3.89, @"stc_main_0_nil", NULL);
+    retryB = player.seekTolCompCalls;
+    recB = atomic_load(&gStatBgRebuildResumed);
+    [player seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+    drainMainRunLoop(0.28);
+    assert(player.seekTolCompCalls == retryB + 1); // only the external call itself, zero retry!
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 0.00) < 0.05);
+
+    // 6B: main thread, non-zero target=1.50, non-nil completion -> MUST cancel & stay at 1.50!
+    enterAwaitingRebuild(3.89, @"stc_main_150_nonnil", NULL);
+    recB = atomic_load(&gStatBgRebuildResumed);
+    __block BOOL extCb6B = NO;
+    [player seekToTime:CMTimeMakeWithSeconds(1.50, 600)
+       toleranceBefore:kCMTimeZero
+        toleranceAfter:kCMTimeZero
+     completionHandler:^(BOOL fin) { (void)fin; extCb6B = YES; }];
+    drainMainRunLoop(0.28);
+    assert(extCb6B == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 1.50) < 0.05);
+
+    // 6C: SAME bg thread, exact target=3.89, non-nil completion on api=stc -> MUST NOT claim (SceneComp never uses stc)!
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    recB = atomic_load(&gStatBgRebuildResumed);
+    __block BOOL extCb6C = NO;
+    AuditMockPlayerItem *it6C = makeItem(@"/tmp/v15_6c.mp4");
+    dispatch_async(bgOriginQ, ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it6C];
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600)
+           toleranceBefore:kCMTimeZero
+            toleranceAfter:kCMTimeZero
+         completionHandler:^(BOOL fin) { (void)fin; extCb6C = YES; }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.28);
+    assert(extCb6C == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+
+    // --- 7. Real interleaving: external api=sc to 0.00 preempts BEFORE delayed native SceneComp seek arrives ---
+    enterAwaitingRebuild(3.89, @"interleave_ext_then_native", NULL);
+    recB = atomic_load(&gStatBgRebuildResumed);
+    [player seekToTime:kCMTimeZero completionHandler:nil]; // external seek wins first!
+    __block BOOL lateNativeCb = NO;
+    dispatch_async(bgOriginQ, ^{
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:^(BOOL fin) {
+            (void)fin;
+            lateNativeCb = YES;
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.28);
+    assert(lateNativeCb == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB); // still cancelled, NEVER resumed!
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+
+    // --- 8. Positive control: genuine same-bg-thread api=sc with non-nil origHandler + frame-snap st still resumes! ---
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    recB = atomic_load(&gStatBgRebuildResumed);
+    __block BOOL posSnapFired = NO;
+    AuditMockPlayerItem *itPos = makeItem(@"/tmp/v15_pos.mp4");
+    dispatch_async(bgOriginQ, ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:itPos];
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:^(BOOL fin) {
+            (void)fin;
+            posSnapFired = YES;
+            [player seekToTime:CMTimeMakeWithSeconds(3.87, 600)
+               toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero];
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.10);
+    assert(posSnapFired == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == recB + 1);
+    assert(player.rate > 0.9f);
+    assert(fabs(player.mockCurrentSec - 3.87) < 0.05);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V15-FIRST-SEEK-CLAIM-PREEMPT]: Strict first-seek provenance gate blocks sc/stc x target0/nonzero x nil/nonnil x thread/API preempts while preserving native snap resume\n");
+}
+
+// [V15-THERMAL-CRITICAL-PRERENDER]: Exercises real production AMEditorPerfSchedulePreRenderAfterIdle under
+// swizzled NSProcessInfo.thermalState:
+// (A) Critical (th=3) at start runs short-window gentle prerender (>0 and <=45 frames);
+// (B) Escalating th=0 -> th=3 mid-run caps work at <=46 frames instead of 330+;
+// (C) Starting playback during th=3 prerender immediately cancels remaining frames!
+static _Atomic NSInteger gAuditMockThermalState = -1;
+static NSProcessInfoThermalState (*orig_ProcessInfo_thermalState)(id, SEL) = NULL;
+static NSProcessInfoThermalState audit_hooked_ProcessInfo_thermalState(id self, SEL _cmd) {
+    NSInteger ov = atomic_load(&gAuditMockThermalState);
+    if (ov >= 0) return (NSProcessInfoThermalState)ov;
+    return orig_ProcessInfo_thermalState ? orig_ProcessInfo_thermalState(self, _cmd) : NSProcessInfoThermalStateNominal;
+}
+
+static void test_v15_thermal_critical_prerender_cap_and_cancellations(void) {
+    Method thM = class_getInstanceMethod(NSProcessInfo.class, @selector(thermalState));
+    assert(thM != NULL);
+    orig_ProcessInfo_thermalState = (NSProcessInfoThermalState (*)(id, SEL))method_getImplementation(thM);
+    method_setImplementation(thM, (IMP)audit_hooked_ProcessInfo_thermalState);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastInteractionAt = 0;
+    gLastExplicitEditAt = 0;
+    gAuditActiveGestureOverride = NULL;
+    atomic_store(&gAuditPreRenderReturnValidCGImage, true);
+    gAuditPreRenderCopyObserver = nil;
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1080, 1920);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[ins];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v15_th.mp4"] options:nil]];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockCurrentSec = 0.0;
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+    AMEditorPerfCancelPreRender();
+    dispatch_sync(gPreRenderQueue, ^{});
+
+    // --- A. th=3 (Critical) at start -> gentle short-window prerender (>0 and <=45 frames!) ---
+    AMEditorPerfClearCache(YES);
+    atomic_store(&gAuditMockThermalState, NSProcessInfoThermalStateCritical);
+    int copyBeforeA = atomic_load(&gAuditPreRenderCopyCallCount);
+    uint64_t preBeforeA = atomic_load(&gStatPreRendered);
+    AMEditorPerfSchedulePreRenderAfterIdle(0.02);
+    drainMainRunLoop(0.08);
+    dispatch_sync(gPreRenderQueue, ^{});
+    int copyDeltaA = atomic_load(&gAuditPreRenderCopyCallCount) - copyBeforeA;
+    uint64_t preDeltaA = atomic_load(&gStatPreRendered) - preBeforeA;
+    assert(copyDeltaA > 0 && copyDeltaA <= 45);
+    assert(preDeltaA == (uint64_t)copyDeltaA);
+
+    // --- B. Escalation mid-run: starts at th=0 (full 330+ targets), hits th=3 at frame 10 -> caps at <=46! ---
+    AMEditorPerfClearCache(YES);
+    atomic_store(&gAuditMockThermalState, NSProcessInfoThermalStateNominal);
+    int copyBeforeB = atomic_load(&gAuditPreRenderCopyCallCount);
+    gAuditPreRenderCopyObserver = ^(int copyIdx) {
+        if ((copyIdx - copyBeforeB) == 10) {
+            atomic_store(&gAuditMockThermalState, NSProcessInfoThermalStateCritical);
+        }
+    };
+    AMEditorPerfSchedulePreRenderAfterIdle(0.02);
+    drainMainRunLoop(0.08);
+    dispatch_sync(gPreRenderQueue, ^{});
+    gAuditPreRenderCopyObserver = nil;
+    int copyDeltaB = atomic_load(&gAuditPreRenderCopyCallCount) - copyBeforeB;
+    assert(copyDeltaB >= 10 && copyDeltaB <= 46);
+
+    // --- C. Playback start during th=3 prerender immediately cancels remaining frames! ---
+    AMEditorPerfClearCache(YES);
+    atomic_store(&gAuditMockThermalState, NSProcessInfoThermalStateCritical);
+    int copyBeforeC = atomic_load(&gAuditPreRenderCopyCallCount);
+    gAuditPreRenderCopyObserver = ^(int copyIdx) {
+        if ((copyIdx - copyBeforeC) == 2) {
+            [player setRate:1.0f];
+        }
+    };
+    AMEditorPerfSchedulePreRenderAfterIdle(0.02);
+    drainMainRunLoop(0.08);
+    dispatch_sync(gPreRenderQueue, ^{});
+    gAuditPreRenderCopyObserver = nil;
+    int copyDeltaC = atomic_load(&gAuditPreRenderCopyCallCount) - copyBeforeC;
+    assert(copyDeltaC >= 2 && copyDeltaC <= 5);
+    [player setRate:0.0f];
+
+    // Cleanly restore original NSProcessInfo thermalState and mock toggles
+    atomic_store(&gAuditMockThermalState, -1);
+    atomic_store(&gAuditPreRenderReturnValidCGImage, false);
+    gAuditPreRenderCopyObserver = nil;
+    method_setImplementation(thM, (IMP)orig_ProcessInfo_thermalState);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V15-THERMAL-CRITICAL-PRERENDER]: Critical th=3 short-window cap (<=45), mid-run escalation cap, and playback cancellation verified\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -3488,7 +3943,9 @@ int main(void) {
         test_v13_bg_rebuild_seek_cancel_retry_and_preempt(); fflush(stdout);
         test_v13_queued_scrub_cache_hit_wakes_idle_prerender(); fflush(stdout);
         test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(); fflush(stdout);
-        printf("ALL 17 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v15_first_seek_claim_preempt_all_completion_apis(); fflush(stdout);
+        test_v15_thermal_critical_prerender_cap_and_cancellations(); fflush(stdout);
+        printf("ALL 19 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }
@@ -3618,7 +4075,7 @@ def run_macos_objc_behavior_suite() -> None:
             ],
             check=True,
         )
-        res1 = subprocess.run([str(perf_test_exe)], text=True, capture_output=True, timeout=30)
+        res1 = subprocess.run([str(perf_test_exe)], text=True, capture_output=True, timeout=60)
         if res1.stdout:
             print(res1.stdout.strip(), flush=True)
         if res1.returncode != 0:

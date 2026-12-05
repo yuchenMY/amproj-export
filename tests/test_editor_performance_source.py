@@ -166,9 +166,24 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "comp.bg_seek_cb",
             "criticalThermal",
             "loopMemCeil",
-            "AMEditorPerformance v14 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
+
+    def test_v15_first_seek_claim_provenance_gate(self):
+        for token in (
+            "gBgRebuildOriginThread",
+            "gBgRebuildHasOriginThread",
+            "gBgRebuildMatchedAt",
+            "nearSavedTarget",
+            "AMEditorPerformance v15 installed (Build 865)",
+        ):
+            self.assertIn(token, PERF_SRC)
+        # Ensure seekTolComp never wraps awaiting bg rebuild
+        stc_idx = PERF_SRC.index("static void hooked_AVPlayer_seekTolComp(")
+        stc_end = PERF_SRC.index("static void hooked_AVPlayerItem_setVideoComp(", stc_idx)
+        stc_body = PERF_SRC[stc_idx:stc_end]
+        self.assertNotIn("AMEditorPerfWrapSeekCompletionIfBgRebuild", stc_body)
+        self.assertIn("AMEditorPerfOnExternalSeekObserved", stc_body)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
