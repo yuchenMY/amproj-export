@@ -2220,6 +2220,7 @@ static void AMHomeUIDumpViewTreeInto(UIView *view, NSUInteger depth,
 // syslog 会把动态 NSLog 参数一律 redact 成 <private>，而新 clang 又禁止在
 // NSLog 上用 %{public}@——所以诊断 dump 走 os_log，并把长输出按 ~16 节点
 // 分块，避免超长行被 syslogd 截断。
+__attribute__((unused))
 static void AMHomeUIDumpViewTree(UIView *root, NSString *tag) {
     if (!root) return;
     NSMutableString *dump = [NSMutableString stringWithFormat:
@@ -2258,8 +2259,24 @@ static void AMHomeUITrimDrawerNow(UIViewController *controller, NSString *source
     }
 }
 
+static BOOL AMHomeUIIsInsideEditor(UIViewController *controller) {
+    UIViewController *cur = controller;
+    for (NSUInteger i = 0; cur && i < 8; i++) {
+        NSString *name = NSStringFromClass(cur.class) ?: @"";
+        if ([name containsString:@"ProjectEditVC"] ||
+            [name containsString:@"EditNavPanelVC"] ||
+            [name containsString:@"EditingPanelVC"]) {
+            return YES;
+        }
+        cur = cur.parentViewController ?: cur.presentingViewController;
+    }
+    return NO;
+}
+
 static void AMHomeUITrimDrawerNowInner(UIViewController *controller,
                                        NSString *source) {
+    // 编辑器内部面板绝不执行首页抽屉视图遍历，避免打开属性面板时 255ms 主线程卡顿。
+    if (AMHomeUIIsInsideEditor(controller)) return;
     UIView *containerView = AMHomeUIDrawerContainerView(controller);
     if (!containerView) {
         os_log(OS_LOG_DEFAULT, "[AMHomeUI] drawer trim skipped (%{public}@): "
@@ -2314,14 +2331,7 @@ static void AMHomeUITrimDrawerNowInner(UIViewController *controller,
            (unsigned long)found[helpVal].count,
            (unsigned long)found[followVal].count,
            (unsigned long)found[ossVal].count, dataTrimFresh, log);
-    if (!aboutNode && !found[helpVal].count && !found[followVal].count &&
-        !found[ossVal].count) {
-        static dispatch_once_t dumpToken;
-        dispatch_once(&dumpToken, ^{
-            AMHomeUIDumpViewTree(containerView, @"containerView");
-            AMHomeUIDumpViewTree(AMHomeUIKeyWindow(), @"keyWindow");
-        });
-    }
+    // 不再在未命中时遍历整个 keyWindow 做无障碍文本 dump（会引发 255ms 主线程卡顿）。
 }
 
 static void AMHomeUIScheduleDrawerTrim(UIViewController *controller) {
