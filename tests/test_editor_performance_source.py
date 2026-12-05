@@ -175,7 +175,6 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "gBgRebuildHasOriginThread",
             "gBgRebuildMatchedAt",
             "nearSavedTarget",
-            "AMEditorPerformance v15 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
         # Ensure seekTolComp never wraps awaiting bg rebuild
@@ -184,6 +183,29 @@ class EditorPerformanceContractTests(unittest.TestCase):
         stc_body = PERF_SRC[stc_idx:stc_end]
         self.assertNotIn("AMEditorPerfWrapSeekCompletionIfBgRebuild", stc_body)
         self.assertIn("AMEditorPerfOnExternalSeekObserved", stc_body)
+
+    def test_v16_defer_duration_rebuild_scale_and_project_cache_guards(self):
+        for token in (
+            "hooked_AVURLAsset_loadValuesAsync",
+            "AMEditorPerfFlushDeferredDurationLoads",
+            "vm.defer_duration",
+            "vm.flush_duration",
+            "shouldReapplyPlayScale",
+            "gBgRebuildStatusWaitCount",
+            "itemNotReadyTempZero",
+            "AMParkedFrameSnapshot",
+            "AMEditorPerfArchiveCacheSnapshotIfSafe",
+            "AMEditorPerfScheduleProjectFingerprintAndRestore",
+            "AMEditorPerfWriteSnapshotToDiskAtomic",
+            "AMEditorPerfReadSnapshotFromDiskMatchingFingerprint",
+            "AMFC0001",
+            "AMFCEND1",
+            "AMEditorPerformance v16 installed (Build 865)",
+        ):
+            self.assertIn(token, PERF_SRC)
+        # Ensure AVURLAsset safe-hook never touches AVAsset base class
+        self.assertIn("AMEditorPerfSafeHook(AVURLAsset.class, @selector(loadValuesAsynchronouslyForKeys:completionHandler:)", PERF_SRC)
+        self.assertNotIn("AMEditorPerfSafeHook(AVAsset.class, @selector(loadValuesAsynchronouslyForKeys:completionHandler:)", PERF_SRC)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
