@@ -157,6 +157,19 @@ class EditorPerformanceContractTests(unittest.TestCase):
         ):
             self.assertIn(token, PERF_SRC)
 
+    def test_v14_orig_completion_snap_guard_window_anchor_and_thermal_prerender(self):
+        for token in (
+            "gBgRebuildInOrigCompletion",
+            "gBgRebuildOrigCompletionThread",
+            "gBgRebuildWindowAnchorSec",
+            "isOrigCompFrameSnap",
+            "comp.bg_seek_cb",
+            "criticalThermal",
+            "loopMemCeil",
+            "AMEditorPerformance v14 installed (Build 865)",
+        ):
+            self.assertIn(token, PERF_SRC)
+
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
         self.assertIn("-framework Accelerate", MAKEFILE)

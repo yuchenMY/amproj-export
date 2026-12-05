@@ -331,8 +331,11 @@ static uint64_t gBgRebuildSessionID = 0;
 static uint64_t gBgRebuildFgEpoch = 0;
 static int gBgRebuildSeekRetryCount = 0;
 static BOOL gBgRebuildInternalSeeking = NO;
+static BOOL gBgRebuildInOrigCompletion = NO;
+static pthread_t gBgRebuildOrigCompletionThread;
 static int gConsecutiveBgRebuildResumes = 0;
 static double gLastBgRebuildPlayheadSec = -1.0;
+static double gBgRebuildWindowAnchorSec = -1.0;
 static CFTimeInterval gLastReplaceItemAt = 0;
 static CGFloat gLastScrollOffsetX = 0;
 static CGPoint gPreviewTouchStartPt = {0, 0};
@@ -1910,8 +1913,11 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
         AMEditorPerfClearWaitingPreRenderLocked();
         os_unfair_lock_unlock(&gLiveStateLock);
 
-        if (NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateCritical) return;
-        if (AMEditorPerfMemoryFootprintBytes() > kAMPreRenderMemCeil) return;
+        NSProcessInfoThermalState thermalAtStart = NSProcessInfo.processInfo.thermalState;
+        BOOL criticalThermal = (thermalAtStart >= NSProcessInfoThermalStateCritical);
+        uint64_t memCeil = criticalThermal
+            ? (kAMPreRenderMemCeil - 80ULL * 1024ULL * 1024ULL) : kAMPreRenderMemCeil;
+        if (AMEditorPerfMemoryFootprintBytes() > memCeil) return;
 
         AVAsset *asset = item.asset;
         if (!asset) return;
@@ -1954,8 +1960,11 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
         // 阶段 4：将播放头前后已缓存的降清帧自动高清升级为 1.0 原画质量
         NSMutableArray<NSNumber *> *targets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
-        int64_t immediateFwd = (int64_t)MIN(140.0, ceil(fps * 4.0));
-        for (int64_t d = 0; d <= immediateFwd && targets.count < 120; d++) {
+        int64_t immediateFwd = criticalThermal
+            ? (int64_t)MIN(45.0, ceil(fps * 1.5))
+            : (int64_t)MIN(140.0, ceil(fps * 4.0));
+        NSUInteger immediateCap = criticalThermal ? 45 : 120;
+        for (int64_t d = 0; d <= immediateFwd && targets.count < immediateCap; d++) {
             int64_t f = curFrame + d;
             if (f >= 0 && f <= maxFrame && !AMEditorPerfHasExactFrame(sessionID, f)) {
                 NSNumber *n = @(f);
@@ -1963,49 +1972,51 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                 [seen addObject:n];
             }
         }
-        int64_t anchorFwd = (int64_t)MIN(420.0, ceil(fps * 14.0));
-        int64_t anchorBwd = (int64_t)MIN(100.0, ceil(fps * 3.0));
-        for (int64_t d = 0; d <= anchorFwd && targets.count < 210; d += 3) {
-            int64_t f = curFrame + d;
-            NSNumber *n = @(f);
-            if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
-                [targets addObject:n];
-                [seen addObject:n];
+        if (!criticalThermal) {
+            int64_t anchorFwd = (int64_t)MIN(420.0, ceil(fps * 14.0));
+            int64_t anchorBwd = (int64_t)MIN(100.0, ceil(fps * 3.0));
+            for (int64_t d = 0; d <= anchorFwd && targets.count < 210; d += 3) {
+                int64_t f = curFrame + d;
+                NSNumber *n = @(f);
+                if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
+                    [targets addObject:n];
+                    [seen addObject:n];
+                }
             }
-        }
-        for (int64_t d = 3; d <= anchorBwd && targets.count < 240; d += 3) {
-            int64_t f = curFrame - d;
-            NSNumber *n = @(f);
-            if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
-                [targets addObject:n];
-                [seen addObject:n];
+            for (int64_t d = 3; d <= anchorBwd && targets.count < 240; d += 3) {
+                int64_t f = curFrame - d;
+                NSNumber *n = @(f);
+                if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
+                    [targets addObject:n];
+                    [seen addObject:n];
+                }
             }
-        }
-        int64_t denseFwd = (int64_t)MIN(340.0, ceil(fps * 11.0));
-        int64_t denseBwd = (int64_t)MIN(60.0, ceil(fps * 2.0));
-        for (int64_t d = immediateFwd + 1; d <= denseFwd && targets.count < 330; d++) {
-            int64_t f = curFrame + d;
-            NSNumber *n = @(f);
-            if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
-                [targets addObject:n];
-                [seen addObject:n];
+            int64_t denseFwd = (int64_t)MIN(340.0, ceil(fps * 11.0));
+            int64_t denseBwd = (int64_t)MIN(60.0, ceil(fps * 2.0));
+            for (int64_t d = immediateFwd + 1; d <= denseFwd && targets.count < 330; d++) {
+                int64_t f = curFrame + d;
+                NSNumber *n = @(f);
+                if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
+                    [targets addObject:n];
+                    [seen addObject:n];
+                }
             }
-        }
-        for (int64_t d = 1; d <= denseBwd && targets.count < 350; d++) {
-            int64_t f = curFrame - d;
-            NSNumber *n = @(f);
-            if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
-                [targets addObject:n];
-                [seen addObject:n];
+            for (int64_t d = 1; d <= denseBwd && targets.count < 350; d++) {
+                int64_t f = curFrame - d;
+                NSNumber *n = @(f);
+                if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
+                    [targets addObject:n];
+                    [seen addObject:n];
+                }
             }
-        }
-        int64_t upgradeFwd = (int64_t)MIN(200.0, ceil(fps * 6.0));
-        for (int64_t d = 0; d <= upgradeFwd && targets.count < 380; d++) {
-            int64_t f = curFrame + d;
-            NSNumber *n = @(f);
-            if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactHighQualityFrame(sessionID, f)) {
-                [targets addObject:n];
-                [seen addObject:n];
+            int64_t upgradeFwd = (int64_t)MIN(200.0, ceil(fps * 6.0));
+            for (int64_t d = 0; d <= upgradeFwd && targets.count < 380; d++) {
+                int64_t f = curFrame + d;
+                NSNumber *n = @(f);
+                if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactHighQualityFrame(sessionID, f)) {
+                    [targets addObject:n];
+                    [seen addObject:n];
+                }
             }
         }
         if (!targets.count) return;
@@ -2081,8 +2092,8 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
 
         uint64_t storedBefore = atomic_load(&gStatPreRenderStored);
         AMEditorPerfTraceEvent(@"pre.start",
-                               [NSString stringWithFormat:@"targets=%lu startF=%lld",
-                                (unsigned long)targets.count, (long long)curFrame]);
+                               [NSString stringWithFormat:@"targets=%lu startF=%lld th=%ld",
+                                (unsigned long)targets.count, (long long)curFrame, (long)thermalAtStart]);
 
         dispatch_async(gPreRenderQueue, ^{
             @autoreleasepool {
@@ -2100,8 +2111,13 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                         atomic_load(&gActiveLiveRenders) > 0) {
                         break;
                     }
-                    if (AMEditorPerfMemoryFootprintBytes() > kAMPreRenderMemCeil ||
-                        NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateCritical) {
+                    NSProcessInfoThermalState loopThermal = NSProcessInfo.processInfo.thermalState;
+                    uint64_t loopMemCeil = (loopThermal >= NSProcessInfoThermalStateCritical)
+                        ? (kAMPreRenderMemCeil - 80ULL * 1024ULL * 1024ULL) : kAMPreRenderMemCeil;
+                    if (AMEditorPerfMemoryFootprintBytes() > loopMemCeil) {
+                        break;
+                    }
+                    if (loopThermal >= NSProcessInfoThermalStateCritical && doneCount >= 45) {
                         break;
                     }
                     int64_t f = frameNum.longLongValue;
@@ -2129,7 +2145,8 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                     }
 
                     NSProcessInfoThermalState thermal = NSProcessInfo.processInfo.thermalState;
-                    useconds_t paceUS = (thermal >= NSProcessInfoThermalStateSerious) ? 12000 :
+                    useconds_t paceUS = (thermal >= NSProcessInfoThermalStateCritical) ? 45000 :
+                                        (thermal >= NSProcessInfoThermalStateSerious) ? 12000 :
                                         (thermal >= NSProcessInfoThermalStateFair) ? 3000 : 800;
                     usleep(paceUS);
                 }
@@ -2462,6 +2479,7 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         AMEditorPerfCancelPendingBgRebuildResumeLocked();
         gConsecutiveBgRebuildResumes = 0;
         gLastBgRebuildPlayheadSec = -1.0;
+        gBgRebuildWindowAnchorSec = -1.0;
         gLastReplaceItemAt = 0;
         AMEditorPerfClearWaitingPreRenderLocked();
         ++gPreRenderScheduleSeq;
@@ -2553,6 +2571,7 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         AMEditorPerfCancelPendingBgRebuildResumeLocked();
         gConsecutiveBgRebuildResumes = 0;
         gLastBgRebuildPlayheadSec = -1.0;
+        gBgRebuildWindowAnchorSec = -1.0;
         gLastReplaceItemAt = 0;
         AMEditorPerfClearWaitingPreRenderLocked();
         ++gPreRenderScheduleSeq;
@@ -2702,6 +2721,10 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             // 绝不允许旧的 gPendingRefreshOnRestore 在 replaceCurrentItem 临时归零瞬间发出 seekToTime:0.00 覆盖播放头！
             gPendingRestoreFull = NO;
             gPendingRefreshOnRestore = NO;
+            if (compSwitched && gUserWantsPlaying) {
+                // 换项后原生 setVideoComposition 将倍率复原为 1.00 时，允许播放自适应无需干等 2s 冷却立即生效
+                gLastPlayScaleAdaptAt = 0;
+            }
         }
         BOOL suppressIdlePreRender = gUserWantsPlaying || gBgPauseCandidateActive || gBgRebuildAwaitingSeek;
 
@@ -2972,8 +2995,11 @@ static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
         gBgPauseCandidateActive = NO;
 
         if (candValid) {
-            if (gLastBgRebuildPlayheadSec >= 0.0 && (candSec - gLastBgRebuildPlayheadSec) >= 1.0) {
+            if (gConsecutiveBgRebuildResumes == 0 || gBgRebuildWindowAnchorSec < 0.0) {
+                gBgRebuildWindowAnchorSec = candSec;
+            } else if ((candSec - gBgRebuildWindowAnchorSec) >= 1.0) {
                 gConsecutiveBgRebuildResumes = 0;
+                gBgRebuildWindowAnchorSec = candSec;
             }
             if (gConsecutiveBgRebuildResumes < 6) {
                 matchedBgRebuild = YES;
@@ -3134,6 +3160,7 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
                 gLastStallPlayheadSec = -1.0;
                 gConsecutiveBgRebuildResumes = 0;
                 gLastBgRebuildPlayheadSec = -1.0;
+                gBgRebuildWindowAnchorSec = -1.0;
                 AMEditorPerfCancelPendingBgRebuildResumeLocked();
             }
             // 计算重工程起播自适应档位：高分辨率重工程直接以流畅倍率起跑，避免冷播 70ms 拖垮实时时钟
@@ -3185,6 +3212,7 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
                 AMEditorPerfCancelPendingBgRebuildResumeLocked();
                 gConsecutiveBgRebuildResumes = 0;
                 gLastBgRebuildPlayheadSec = -1.0;
+                gBgRebuildWindowAnchorSec = -1.0;
             }
             gUserWantsPlaying = NO;
             gLastLivePlayRate = 0.0f;
@@ -3323,24 +3351,68 @@ static void (^ _Nullable AMEditorPerfWrapSeekCompletionIfBgRebuild(AVPlayer *pla
     double seekTargetSec = CMTimeGetSeconds(time);
     if (isfinite(seekTargetSec) && seekTargetSec > 0.05) {
         savedSec = seekTargetSec;
+        os_unfair_lock_lock(&gLiveStateLock);
+        if (gBgRebuildResumeSeq == resumeSeq && gBgRebuildTargetItem == targetItem) {
+            gBgRebuildTargetSec = seekTargetSec;
+        }
+        os_unfair_lock_unlock(&gLiveStateLock);
     }
     __weak AVPlayer *weakPlayer = player;
     __weak AVPlayerItem *weakItem = targetItem;
     void (^origHandler)(BOOL) = [completionHandler copy];
     return ^(BOOL finished) {
+        BOOL enteredOrigCompGuard = NO;
         if (origHandler) {
-            origHandler(finished);
+            os_unfair_lock_lock(&gLiveStateLock);
+            if (gBgRebuildResumeSeq == resumeSeq &&
+                gBgRebuildTargetItem != nil &&
+                gBgRebuildTargetItem == weakItem &&
+                gLivePlayer == weakPlayer) {
+                gBgRebuildInOrigCompletion = YES;
+                gBgRebuildOrigCompletionThread = pthread_self();
+                enteredOrigCompGuard = YES;
+            }
+            os_unfair_lock_unlock(&gLiveStateLock);
+            @try {
+                origHandler(finished);
+            } @finally {
+                if (enteredOrigCompGuard) {
+                    os_unfair_lock_lock(&gLiveStateLock);
+                    if (gBgRebuildInOrigCompletion && pthread_equal(pthread_self(), gBgRebuildOrigCompletionThread)) {
+                        gBgRebuildInOrigCompletion = NO;
+                    }
+                    os_unfair_lock_unlock(&gLiveStateLock);
+                }
+            }
         }
+        double effectiveSavedSec = savedSec;
+        BOOL stillAlive = NO;
+        os_unfair_lock_lock(&gLiveStateLock);
+        if (gBgRebuildResumeSeq == resumeSeq &&
+            gBgRebuildTargetItem != nil &&
+            gBgRebuildTargetItem == weakItem) {
+            stillAlive = YES;
+            if (isfinite(gBgRebuildTargetSec) && gBgRebuildTargetSec >= 0.0) {
+                effectiveSavedSec = gBgRebuildTargetSec;
+            }
+        }
+        os_unfair_lock_unlock(&gLiveStateLock);
+        double curAtCb = weakPlayer ? CMTimeGetSeconds(weakPlayer.currentTime) : -1.0;
+        if (!isfinite(curAtCb)) curAtCb = -1.0;
+        AMEditorPerfTraceEvent(@"comp.bg_seek_cb",
+                               [NSString stringWithFormat:@"fin=%d cur=%.2f saved=%.2f alive=%d main=%d",
+                                finished ? 1 : 0, curAtCb, effectiveSavedSec,
+                                stillAlive ? 1 : 0, NSThread.isMainThread ? 1 : 0]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
             AMEditorPerfExecuteBgRebuildResumeOnMain(
                 weakPlayer, weakItem, resumeSeq, resumeSid, resumeFgEpoch,
-                resumeRate, savedSec, finished, NO);
+                resumeRate, effectiveSavedSec, finished, NO);
         });
     };
 }
 
-static void AMEditorPerfTraceLiveSeek(AVPlayer *player, NSString *apiTag, CMTime time, BOOL bgWrapped) {
+static void AMEditorPerfTraceLiveSeek(AVPlayer *player, NSString *apiTag, CMTime time, BOOL bgWrapped, BOOL bgSnap) {
     if (!player || !atomic_load(&gEditorActive)) return;
     double targetSec = CMTimeGetSeconds(time);
     if (!isfinite(targetSec)) targetSec = -1.0;
@@ -3363,29 +3435,47 @@ static void AMEditorPerfTraceLiveSeek(AVPlayer *player, NSString *apiTag, CMTime
     double curBefore = CMTimeGetSeconds(player.currentTime);
     if (!isfinite(curBefore)) curBefore = -1.0;
     AMEditorPerfTraceEvent(@"player.seek",
-                           [NSString stringWithFormat:@"api=%@ to=%.2f pre=%.2f main=%d bgW=%d",
-                            apiTag ?: @"?", targetSec, curBefore, NSThread.isMainThread ? 1 : 0, bgWrapped ? 1 : 0]);
+                           [NSString stringWithFormat:@"api=%@ to=%.2f pre=%.2f main=%d bgW=%d%@",
+                            apiTag ?: @"?", targetSec, curBefore, NSThread.isMainThread ? 1 : 0,
+                            bgWrapped ? 1 : 0, bgSnap ? @" snap=1" : @""]);
 }
 
-static void AMEditorPerfOnExternalSeekObserved(AVPlayer *player) {
-    if (!player) return;
+static BOOL AMEditorPerfOnExternalSeekObserved(AVPlayer *player, CMTime time) {
+    if (!player) return NO;
+    double targetSec = CMTimeGetSeconds(time);
+    BOOL snappedByOrigCompletion = NO;
     os_unfair_lock_lock(&gLiveStateLock);
     if (gLivePlayer == player && !gBgRebuildInternalSeeking &&
         (gBgRebuildAwaitingSeek || gBgRebuildTargetItem != nil)) {
-        // 外部发起新的 seek 抢占：立即作废正在等待或重定位中的后台重建续播令牌，尊重最新定位意图！
-        AMEditorPerfCancelPendingBgRebuildResumeLocked();
-        if (player.rate < 0.01f) {
-            gUserWantsPlaying = NO;
-            gLastLivePlayRate = 0.0f;
-            atomic_store(&gUserWantsPlayingFast, false);
+        BOOL isOrigCompFrameSnap = gBgRebuildInOrigCompletion &&
+                                   pthread_equal(pthread_self(), gBgRebuildOrigCompletionThread) &&
+                                   !gBgRebuildAwaitingSeek &&
+                                   gBgRebuildTargetItem != nil &&
+                                   isfinite(targetSec) && targetSec >= 0.0 &&
+                                   fabs(targetSec - gBgRebuildTargetSec) <= 0.50;
+        if (isOrigCompFrameSnap) {
+            // 原生 SceneComp seek completion (0x21eca4 -> 0x213160) 内部同线程帧对齐 seek（如 3.89 -> 3.87）：
+            // 更新精确对齐目标时间并保留续播令牌，绝不误判为外部抢占！
+            gBgRebuildTargetSec = targetSec;
+            snappedByOrigCompletion = YES;
+        } else {
+            // 外部发起新的 seek 抢占（含并发跨线程 seek 或跨区间跳变 > 0.50s）：
+            // 立即作废正在等待或重定位中的后台重建续播令牌，尊重最新定位意图！
+            AMEditorPerfCancelPendingBgRebuildResumeLocked();
+            if (player.rate < 0.01f) {
+                gUserWantsPlaying = NO;
+                gLastLivePlayRate = 0.0f;
+                atomic_store(&gUserWantsPlayingFast, false);
+            }
         }
     }
     os_unfair_lock_unlock(&gLiveStateLock);
+    return snappedByOrigCompletion;
 }
 
 static void hooked_AVPlayer_seek(id self, SEL _cmd, CMTime time) {
-    AMEditorPerfOnExternalSeekObserved((AVPlayer *)self);
-    AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"s0", time, NO);
+    BOOL bgSnap = AMEditorPerfOnExternalSeekObserved((AVPlayer *)self, time);
+    AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"s0", time, NO, bgSnap);
     if (orig_AVPlayer_seek) {
         orig_AVPlayer_seek(self, _cmd, time);
     }
@@ -3393,10 +3483,11 @@ static void hooked_AVPlayer_seek(id self, SEL _cmd, CMTime time) {
 
 static void hooked_AVPlayer_seekComp(id self, SEL _cmd, CMTime time, void (^completionHandler)(BOOL)) {
     void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild((AVPlayer *)self, time, completionHandler);
+    BOOL bgSnap = NO;
     if (!wrapped) {
-        AMEditorPerfOnExternalSeekObserved((AVPlayer *)self);
+        bgSnap = AMEditorPerfOnExternalSeekObserved((AVPlayer *)self, time);
     }
-    AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"sc", time, wrapped != nil);
+    AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"sc", time, wrapped != nil, bgSnap);
     if (orig_AVPlayer_seekComp) {
         orig_AVPlayer_seekComp(self, _cmd, time, wrapped ?: completionHandler);
     }
@@ -3404,8 +3495,8 @@ static void hooked_AVPlayer_seekComp(id self, SEL _cmd, CMTime time, void (^comp
 
 static void hooked_AVPlayer_seekTol(id self, SEL _cmd, CMTime time, CMTime tolBefore, CMTime tolAfter) {
     AVPlayer *player = (AVPlayer *)self;
-    AMEditorPerfOnExternalSeekObserved(player);
-    AMEditorPerfTraceLiveSeek(player, @"st", time, NO);
+    BOOL bgSnap = AMEditorPerfOnExternalSeekObserved(player, time);
+    AMEditorPerfTraceLiveSeek(player, @"st", time, NO, bgSnap);
     if (CMTIME_COMPARE_INLINE(tolBefore, ==, kCMTimeZero) &&
         CMTIME_COMPARE_INLINE(tolAfter, ==, kCMTimeZero)) {
         CMTime scrubTol = kCMTimeZero;
@@ -3421,10 +3512,11 @@ static void hooked_AVPlayer_seekTolComp(id self, SEL _cmd, CMTime time, CMTime t
                                         void (^completionHandler)(BOOL)) {
     AVPlayer *player = (AVPlayer *)self;
     void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild(player, time, completionHandler);
+    BOOL bgSnap = NO;
     if (!wrapped) {
-        AMEditorPerfOnExternalSeekObserved(player);
+        bgSnap = AMEditorPerfOnExternalSeekObserved(player, time);
     }
-    AMEditorPerfTraceLiveSeek(player, @"stc", time, wrapped != nil);
+    AMEditorPerfTraceLiveSeek(player, @"stc", time, wrapped != nil, bgSnap);
     void (^effectiveComp)(BOOL) = wrapped ?: completionHandler;
     if (!wrapped &&
         CMTIME_COMPARE_INLINE(tolBefore, ==, kCMTimeZero) &&
@@ -4392,6 +4484,7 @@ static void AMEditorPerfHandleDidEnterBackground(void) {
     AMEditorPerfCancelPendingBgRebuildResumeLocked();
     gConsecutiveBgRebuildResumes = 0;
     gLastBgRebuildPlayheadSec = -1.0;
+    gBgRebuildWindowAnchorSec = -1.0;
     AMEditorPerfClearWaitingPreRenderLocked();
     ++gPreRenderScheduleSeq;
     ++gDraftRestoreSeq;
@@ -4606,6 +4699,7 @@ void AMEditorPerformanceInstall(void) {
                 AMEditorPerfCancelPendingBgRebuildResumeLocked();
                 gConsecutiveBgRebuildResumes = 0;
                 gLastBgRebuildPlayheadSec = -1.0;
+                gBgRebuildWindowAnchorSec = -1.0;
             }
             os_unfair_lock_unlock(&gLiveStateLock);
             if (match) {
@@ -4646,6 +4740,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v13 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v14 installed (Build 865)");
     });
 }

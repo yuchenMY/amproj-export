@@ -3230,6 +3230,234 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     printf("PASS [V13-QUEUED-REPLAY-CACHE-HIT]: Queued scrub cache-hit terminal wakes idle prerender once; play & switch cancellations verified\n");
 }
 
+// [V14-ORIG-COMP-SNAP-RAPID]: Reproduces exact real-device v13 stop (L0261..L0264 / L0297..L0300 / L0354..L0357):
+// 1. Positive A (inline bg thread) & A2 (delayed main thread): SceneComp origHandler (0x21eca4 -> 0x213160)
+//    synchronously calls seekToTime:frameSnapped toleranceBefore:0 toleranceAfter:0 (3.89->3.87 / 9.20->9.17) ->
+//    MUST NOT cancel pending bg rebuild token; resumes smoothly at snapped position without retry seek!
+// 2. Negative B1 (same-thread >0.50s jump inside origHandler) & Negative B2 (concurrent cross-thread external seek
+//    even within 0.10s during origHandler) -> MUST cancel resume token and keep paused at new seek position!
+// 3. Positive C (8 rapid 0.40s video cuts advancing 9.20->12.00s): window anchor resets retry budget on >=1.0s net
+//    progress so all 8 resume seamlessly, while in-place stall loop still trips the 6-retry breaker on attempt 7!
+static void test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(void) {
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(replaceCurrentItemWithPlayerItem:),
+                         (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:),
+                         (IMP)hooked_AVPlayer_seek, (IMP *)&orig_AVPlayer_seek);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekComp, (IMP *)&orig_AVPlayer_seekComp);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:),
+                         (IMP)hooked_AVPlayer_seekTol, (IMP *)&orig_AVPlayer_seekTol);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekTolComp, (IMP *)&orig_AVPlayer_seekTolComp);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+    gAuditActiveGestureOverride = NULL;
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    AuditMockPlayerItem *(^makeItem)(NSString *) = ^AuditMockPlayerItem *(NSString *path) {
+        _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+        AVMutableVideoComposition *mc = [AVMutableVideoComposition videoComposition];
+        mc.renderSize = CGSizeMake(1080, 1920);
+        mc.frameDuration = CMTimeMake(1, 30);
+        mc.instructions = @[ins];
+        AuditMockPlayerItem *it = [[AuditMockPlayerItem alloc] initWithAsset:
+            [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil]];
+        it.mockComp = mc;
+        return it;
+    };
+
+    AuditMockPlayerItem *it0 = makeItem(@"/tmp/v14_bg0.mp4");
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.resetTimeOnReplace = YES;
+    player.replaceResetToSec = 0.0;
+    player.mockCurrentSec = 3.89;
+    player.mockItem = it0;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    // --- 1A. Positive: exact real-device L0261..L0264 inline bg-thread completion snapping 3.89 -> 3.87 ---
+    [player setRate:1.0f];
+    uint64_t bgRecBefore1A = atomic_load(&gStatBgRebuildResumed);
+    int retryBefore1A = player.seekTolCompCalls;
+    __block BOOL snapFired1A = NO;
+    AuditMockPlayerItem *it1A = makeItem(@"/tmp/v14_bg1a.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it1A];
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:^(BOOL finished) {
+            (void)finished;
+            snapFired1A = YES;
+            // Exact Build 865 0x21eca4 -> 0x213160 synchronous frame-snap seek!
+            [player seekToTime:CMTimeMakeWithSeconds(3.87, 600)
+               toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero];
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.12);
+    assert(snapFired1A == YES);
+    assert(player.seekTolCompCalls == retryBefore1A); // no retry needed!
+    assert(atomic_load(&gStatBgRebuildResumed) == bgRecBefore1A + 1);
+    assert(player.rate > 0.9f);
+    assert(gUserWantsPlaying == YES);
+    assert(fabs(player.mockCurrentSec - 3.87) < 0.05);
+
+    // --- 1B. Positive: delayed main-thread completion (matching L0233/L0243 main=1) snapping 9.20 -> 9.17 ---
+    player.mockCurrentSec = 9.20;
+    player.nextSeekCustomEnabled = YES;
+    player.nextSeekShouldFinish = YES;
+    player.nextSeekUpdatesTime = YES;
+    player.nextSeekDelaySec = 0.03;
+    player.nextSeekConsumeOnce = YES;
+    uint64_t bgRecBefore1B = atomic_load(&gStatBgRebuildResumed);
+    __block BOOL snapFired1B = NO;
+    AuditMockPlayerItem *it1B = makeItem(@"/tmp/v14_bg1b.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it1B];
+        [player seekToTime:CMTimeMakeWithSeconds(9.20, 600) completionHandler:^(BOOL finished) {
+            (void)finished;
+            snapFired1B = YES;
+            [player seekToTime:CMTimeMakeWithSeconds(9.17, 600)
+               toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero];
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.16);
+    assert(snapFired1B == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) == bgRecBefore1B + 1);
+    assert(player.rate > 0.9f);
+    assert(fabs(player.mockCurrentSec - 9.17) < 0.05);
+
+    // --- 2A. Negative: origHandler seeks far away (>0.50s delta: 3.89 -> 1.00) -> MUST cancel & stay paused ---
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    uint64_t bgRecBefore2A = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it2A = makeItem(@"/tmp/v14_bg2a.mp4");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it2A];
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:^(BOOL finished) {
+            (void)finished;
+            [player seekToTime:CMTimeMakeWithSeconds(1.00, 600)
+               toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero];
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.12);
+    assert(atomic_load(&gStatBgRebuildResumed) == bgRecBefore2A);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 1.00) < 0.05);
+
+    // --- 2B. Negative: concurrent cross-thread external seek during origHandler (even within 0.10s) -> MUST cancel ---
+    player.mockCurrentSec = 3.89;
+    [player setRate:1.0f];
+    uint64_t bgRecBefore2B = atomic_load(&gStatBgRebuildResumed);
+    AuditMockPlayerItem *it2B = makeItem(@"/tmp/v14_bg2b.mp4");
+    dispatch_queue_t otherQ = dispatch_queue_create("com.amproj.audit.v14.other", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:it2B];
+        [player seekToTime:CMTimeMakeWithSeconds(3.89, 600) completionHandler:^(BOOL finished) {
+            (void)finished;
+            // Different thread issues external seek while gBgRebuildInOrigCompletion is active!
+            dispatch_sync(otherQ, ^{
+                [player seekToTime:CMTimeMakeWithSeconds(3.95, 600)
+                   toleranceBefore:kCMTimeZero
+                    toleranceAfter:kCMTimeZero];
+            });
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.12);
+    assert(atomic_load(&gStatBgRebuildResumed) == bgRecBefore2B);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+    assert(fabs(player.mockCurrentSec - 3.95) < 0.05);
+
+    // --- 3. Positive C: 8 rapid 0.40s cuts advancing 9.20 -> 12.00s all resume seamlessly ---
+    player.mockCurrentSec = 9.20;
+    [player setRate:1.0f];
+    uint64_t bgRecBefore3 = atomic_load(&gStatBgRebuildResumed);
+    for (int cut = 0; cut < 8; cut++) {
+        double cutSec = 9.20 + cut * 0.40;
+        double snapSec = cutSec - 0.02;
+        player.mockCurrentSec = cutSec;
+        AuditMockPlayerItem *itCut = makeItem([NSString stringWithFormat:@"/tmp/v14_cut_%d.mp4", cut]);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [player setRate:0.0f];
+            [player replaceCurrentItemWithPlayerItem:itCut];
+            [player seekToTime:CMTimeMakeWithSeconds(cutSec, 600) completionHandler:^(BOOL finished) {
+                (void)finished;
+                [player seekToTime:CMTimeMakeWithSeconds(snapSec, 600)
+                   toleranceBefore:kCMTimeZero
+                    toleranceAfter:kCMTimeZero];
+            }];
+            dispatch_semaphore_signal(sem);
+        });
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+        drainMainRunLoop(0.08);
+        assert(player.rate > 0.9f);
+        assert(fabs(player.mockCurrentSec - snapSec) < 0.05);
+    }
+    assert(atomic_load(&gStatBgRebuildResumed) == bgRecBefore3 + 8);
+
+    // --- 3B. Circuit breaker: 7 rapid in-place rebuilds (<1.0s net advance) still trip on attempt 7 ---
+    player.mockCurrentSec = 13.00;
+    [player setRate:1.0f];
+    for (int k = 0; k < 7; k++) {
+        double stuckSec = 13.00 + k * 0.05; // max net advance = 0.30s < 1.0s
+        player.mockCurrentSec = stuckSec;
+        AuditMockPlayerItem *itStuck = makeItem([NSString stringWithFormat:@"/tmp/v14_stuck_%d.mp4", k]);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [player setRate:0.0f];
+            [player replaceCurrentItemWithPlayerItem:itStuck];
+            [player seekToTime:CMTimeMakeWithSeconds(stuckSec, 600) completionHandler:^(BOOL finished) {
+                (void)finished;
+                [player seekToTime:CMTimeMakeWithSeconds(stuckSec - 0.02, 600)
+                   toleranceBefore:kCMTimeZero
+                    toleranceAfter:kCMTimeZero];
+            }];
+            dispatch_semaphore_signal(sem);
+        });
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+        drainMainRunLoop(0.08);
+        if (k < 6) {
+            assert(player.rate > 0.9f);
+        } else {
+            assert(player.rate < 0.01f);
+            assert(gUserWantsPlaying == NO);
+        }
+    }
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V14-ORIG-COMP-SNAP-RAPID]: Orig completion frame-snap seek allowed (inline+delayed); jump/cross-thread preempt cancelled; 8 rapid cuts resumed & in-place breaker intact\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -3252,7 +3480,8 @@ int main(void) {
         test_v12_prerender_idle_wake_after_late_frame_and_cancellations(); fflush(stdout);
         test_v13_bg_rebuild_seek_cancel_retry_and_preempt(); fflush(stdout);
         test_v13_queued_scrub_cache_hit_wakes_idle_prerender(); fflush(stdout);
-        printf("ALL 16 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(); fflush(stdout);
+        printf("ALL 17 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }
