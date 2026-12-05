@@ -21,6 +21,7 @@
 #endif
 
 #import <UIKit/UIKit.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #import <signal.h>
 #import <string.h>
@@ -43,6 +44,8 @@ typedef void (*AMProjBacktraceSymbolsFdFn)(void *const *buffer, int size, int fd
 static NSString *const AMProjCrashReportName = @"AMProjExport.crashreport";
 static NSString *const AMProjCrashSessionName = @"AMProjExport.session";
 static NSString *const AMProjCrashPromptMarkName = @"AMProjExport.crashprompt";
+static NSString *const AMProjCrashAckFileName = @"AMProjExport.crashprompt.json";
+static NSString *const AMProjCrashStateFileName = @"AMProjExport.crashstate.json";
 
 // 面包屑：固定 4KB，进程内预渲染，信号处理器里直接 write 出去。
 #define AMProjCrashTrailCapacity 4096
@@ -68,6 +71,93 @@ static NSString *AMProjCrashCacheDirectory(void) {
 
 static NSString *AMProjCrashPathForName(NSString *name) {
     return [AMProjCrashCacheDirectory() stringByAppendingPathComponent:name ?: @""];
+}
+
+static NSString *AMProjCrashLibraryDirectory(void) {
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(
+        NSLibraryDirectory, NSUserDomainMask, YES);
+    NSString *base = paths.firstObject;
+    return base.length ? base : AMProjCrashCacheDirectory();
+}
+
+static NSString *AMProjCrashPersistentPathForName(NSString *name) {
+    return [AMProjCrashLibraryDirectory() stringByAppendingPathComponent:name ?: @""];
+}
+
+static NSString *AMProjCrashReportSHA256(NSString *path) {
+    if (!path.length) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return [hex copy];
+}
+
+static NSDictionary *AMProjCrashReadJSONFile(NSString *path) {
+    if (!path.length) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [parsed isKindOfClass:NSDictionary.class] ? (NSDictionary *)parsed : nil;
+}
+
+static void AMProjCrashWriteJSONFileAtomic(NSDictionary *object, NSString *path) {
+    if (!object || !path.length) return;
+    @try {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:NULL];
+        if (data.length) {
+            [data writeToFile:path atomically:YES];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static BOOL AMProjCrashReportHasKind(NSString *path, NSString *kindValue) {
+    if (!path.length || !kindValue.length) return NO;
+    NSString *text = [NSString stringWithContentsOfFile:path
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    if (!text.length) return NO;
+    NSString *target = [@"kind=" stringByAppendingString:kindValue];
+    return [[text componentsSeparatedByString:@"\n"] containsObject:target];
+}
+
+static BOOL AMProjCrashReportIsUncleanExit(NSString *path) {
+    return AMProjCrashReportHasKind(path, @"unclean_exit");
+}
+
+static BOOL AMProjCrashReportIsRealCrash(NSString *path) {
+    if (!path.length) return NO;
+    if (AMProjCrashReportHasKind(path, @"demo") ||
+        AMProjCrashReportIsUncleanExit(path)) {
+        return NO;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    return data.length > 0;
+}
+
+static BOOL AMProjCrashIsReportAcknowledged(NSString *path) {
+    NSString *sha = AMProjCrashReportSHA256(path);
+    if (!sha.length) return NO;
+    NSDictionary *record = AMProjCrashReadJSONFile(
+        AMProjCrashPersistentPathForName(AMProjCrashAckFileName));
+    NSString *acked = [record[@"acknowledged_sha256"] isKindOfClass:NSString.class]
+        ? record[@"acknowledged_sha256"] : nil;
+    return acked.length && [acked isEqualToString:sha];
+}
+
+static void AMProjCrashMarkReportAcknowledged(NSString *path, NSString *action) {
+    NSString *sha = AMProjCrashReportSHA256(path);
+    if (!sha.length) return;
+    AMProjCrashWriteJSONFileAtomic(@{
+        @"acknowledged_sha256": sha,
+        @"acknowledged_at": @((long long)time(NULL)),
+        @"action": action ?: @"dismiss"
+    }, AMProjCrashPersistentPathForName(AMProjCrashAckFileName));
 }
 
 static void AMProjCrashCopyPath(const char *source, char *destination) {
@@ -196,24 +286,6 @@ static void AMProjCrashWriteReport(NSString *body) {
     } @catch (__unused NSException *exception) {
         // 写不进去就算了，不能让记录日志这件事把 App 弄崩。
     }
-}
-
-static void AMProjCrashRecordUncleanExit(NSString *reason) {
-    NSMutableString *text = [NSMutableString string];
-    [text appendString:@"猫鹤AM 崩溃报告\n"];
-    [text appendFormat:@"kind=%@\n", reason ?: @"unclean_exit"];
-    [text appendFormat:@"time=%lld\n", (long long)time(NULL)];
-    [text appendFormat:@"app=%@\n", AMProjCrashBuildTag()];
-    [text appendString:@"note=上一轮进程没有正常结束（闪退 / 被系统杀掉 / 用户强退），下面是上一次留下的面包屑。\n"];
-    long length = __atomic_load_n(&gAMProjCrashTrailLength, __ATOMIC_ACQUIRE);
-    if (length > 0 && length < AMProjCrashTrailCapacity) {
-        [text appendString:@"\n--- trail ---\n"];
-        NSString *trail = [[NSString alloc] initWithBytes:gAMProjCrashTrail
-                                                   length:(NSUInteger)length
-                                                 encoding:NSUTF8StringEncoding];
-        if (trail.length) [text appendString:trail];
-    }
-    AMProjCrashWriteReport(text);
 }
 
 #pragma mark - 信号 / 异常处理器
@@ -350,9 +422,20 @@ void AMProjCrashReporterInstall(void) {
     } @catch (__unused NSException *exception) {
     }
 
-    // 上一轮是 running 就说明没正常退出（闪退 / 强退 / 系统回收前台进程）。
+    // 记录版本变化（覆盖更新不应误判为崩溃）。
+    NSString *currentBuildTag = AMProjCrashBuildTag();
+    NSString *statePath = AMProjCrashPersistentPathForName(AMProjCrashStateFileName);
+    NSDictionary *previousState = AMProjCrashReadJSONFile(statePath);
+    NSString *previousBuildTag = [previousState[@"build_tag"] isKindOfClass:NSString.class]
+        ? previousState[@"build_tag"] : nil;
+    BOOL upgradedBuild = previousBuildTag.length &&
+        ![previousBuildTag isEqualToString:currentBuildTag];
+    AMProjCrashWriteJSONFileAtomic(@{
+        @"build_tag": currentBuildTag ?: @"",
+        @"updated_at": @((long long)time(NULL))
+    }, statePath);
+
     NSString *previous = AMProjCrashReadSession();
-    BOOL previousWasRunning = [previous hasPrefix:@"running"];
 
     @try {
         struct sigaction action;
@@ -368,29 +451,30 @@ void AMProjCrashReporterInstall(void) {
     } @catch (__unused NSException *exception) {
     }
 
-    // 测试入口写下的演示报告一律在新进程启动时清掉：
-    // 否则用户测完、把 App 划掉再开，会被当成真崩溃再弹一次。
-    NSString *demoPath = AMProjCrashPathForName(AMProjCrashReportName);
-    if (AMProjCrashReportIsDemo(demoPath)) {
-        [[NSFileManager defaultManager] removeItemAtPath:demoPath error:NULL];
+    // 1. 演示报告一律在新进程启动时清掉；
+    // 2. 迁移清理旧版本遗留的 kind=unclean_exit 误报文件，避免升级后继续弹旧误报；
+    //    真实崩溃报告（kind=signal / kind=exception）绝对保留。
+    NSString *existingPath = AMProjCrashPathForName(AMProjCrashReportName);
+    if (AMProjCrashReportIsDemo(existingPath)) {
+        [[NSFileManager defaultManager] removeItemAtPath:existingPath error:NULL];
         NSLog(@"[AMProjExport] demo crash report cleared on launch");
+    } else if (AMProjCrashReportIsUncleanExit(existingPath)) {
+        [[NSFileManager defaultManager] removeItemAtPath:existingPath error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:
+            AMProjCrashPersistentPathForName(AMProjCrashAckFileName) error:NULL];
+        NSLog(@"[AMProjExport] legacy unclean_exit crash report cleared on launch");
     }
 
-    if (previousWasRunning) {
-        NSString *existing = AMProjCrashPathForName(AMProjCrashReportName);
-        if (!AMProjCrashReportIsDemo(existing)) {
-            BOOL hasBody = [NSData dataWithContentsOfFile:existing].length > 0;
-            if (!hasBody) {
-                // 信号处理器多半没跑起来（被 SIGKILL / watchdog 杀掉），
-                // 这里补一份「上一轮没正常结束」的最小报告。
-                AMProjCrashNote(@"session: 上一轮异常结束（无信号处理器报告）");
-                AMProjCrashRecordUncleanExit(@"unclean_exit");
-            }
-        }
-    }
-
+    // 不再根据上一轮 session=running 伪造 unclean_exit 报告：
+    // 手动上划关闭后台、系统后台回收（Jetsam）或覆盖更新都不应被误报为崩溃；
+    // 仅在信号处理器或未捕获异常处理器落盘真实报告时才提示用户。
     AMProjCrashWriteSession(@"running");
-    AMProjCrashNote(@"launch: %@", AMProjCrashBuildTag());
+    if (upgradedBuild) {
+        AMProjCrashNote(@"launch: upgraded from %@ to %@", previousBuildTag, currentBuildTag);
+    } else {
+        AMProjCrashNote(@"launch: %@ (prev=%@)", currentBuildTag,
+                        previous.length ? [previous componentsSeparatedByString:@" "].firstObject : @"none");
+    }
 }
 
 #pragma mark - 待处理报告
@@ -404,6 +488,11 @@ NSString *AMProjCrashReporterPendingReportPath(void) {
 
 BOOL AMProjCrashReporterHasPendingReport(void) {
     return AMProjCrashReporterPendingReportPath() != nil;
+}
+
+BOOL AMProjCrashReporterHasRealReport(void) {
+    NSString *path = AMProjCrashReporterPendingReportPath();
+    return AMProjCrashReportIsRealCrash(path);
 }
 
 NSString *AMProjCrashReporterPendingReportText(void) {
@@ -424,6 +513,8 @@ void AMProjCrashReporterDiscardPending(void) {
         [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
         [[NSFileManager defaultManager] removeItemAtPath:
             AMProjCrashPathForName(AMProjCrashPromptMarkName) error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:
+            AMProjCrashPersistentPathForName(AMProjCrashAckFileName) error:NULL];
     } @catch (__unused NSException *exception) {
     }
 }
@@ -486,10 +577,6 @@ static NSString *AMProjCrashSummaryLine(NSString *reportText) {
     return [NSString stringWithFormat:@"%@ · %@", kind, AMClientPackageDisplayName()];
 }
 
-static BOOL AMProjCrashIsUnconfirmedExit(NSString *reportText) {
-    return [[reportText componentsSeparatedByString:@"\n"] containsObject:@"kind=unclean_exit"];
-}
-
 #pragma mark - 提示 UI：一行横幅 + 底部抽屉（浅色，克制版）
 
 static UIColor *AMProjCrashColor(NSUInteger rgbaHex, CGFloat alpha) {
@@ -519,9 +606,12 @@ static UIFont *AMProjCrashFont(CGFloat size, UIFontWeight weight) {
 @property (nonatomic, copy) NSString *bodyText;
 @property (nonatomic, copy) NSString *primaryTitle;
 @property (nonatomic, copy) NSString *secondaryTitle;
+@property (nonatomic, copy) NSString *tertiaryTitle;
 @property (nonatomic, copy) void (^primaryHandler)(void);
 @property (nonatomic, copy) void (^secondaryHandler)(void);
+@property (nonatomic, copy) void (^tertiaryHandler)(void);
 @property (nonatomic, copy) void (^copyHandler)(void);
+@property (nonatomic, copy) void (^dismissHandler)(void);
 - (void)dismissSheet;
 - (void)showStateWithHeadline:(NSString *)headline meta:(NSString *)meta
                      bodyText:(NSString *)body
@@ -538,6 +628,7 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
     UILabel *_bodyLabel;
     UIButton *_primaryButton;
     UIButton *_secondaryButton;
+    UIButton *_tertiaryButton;
     UIControl *_dimView;
     BOOL _dismissing;
 }
@@ -611,6 +702,13 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
                forControlEvents:UIControlEventTouchUpInside];
     [_panel addSubview:_secondaryButton];
 
+    _tertiaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _tertiaryButton.titleLabel.font = AMProjCrashFont(13.0, UIFontWeightRegular);
+    [_tertiaryButton setTitleColor:AMProjCrashColor(0xC93B3B, 1.0) forState:UIControlStateNormal];
+    [_tertiaryButton addTarget:self action:@selector(tertiaryTapped:)
+              forControlEvents:UIControlEventTouchUpInside];
+    [_panel addSubview:_tertiaryButton];
+
     [self applyContent];
 }
 
@@ -626,12 +724,15 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
     BOOL hasMeta = (_metaLabel.text.length > 0);
     BOOL hasSecondary = (_secondaryButton.titleLabel.text.length > 0 &&
                          !_secondaryButton.hidden);
+    BOOL hasTertiary = (_tertiaryButton.titleLabel.text.length > 0 &&
+                        !_tertiaryButton.hidden);
 
     CGFloat contentHeight = 26 + 26                       // 抓手留白 + 标题
         + (hasMeta ? 6 + 16 : 0)                          // meta
         + 18 + bodyHeight
         + 28 + 52                                          // 主按钮
         + (hasSecondary ? 12 + 20 : 0)
+        + (hasTertiary ? 10 + 20 : 0)
         + 26;
     CGFloat panelHeight = contentHeight + self.view.safeAreaInsets.bottom;
 
@@ -661,6 +762,10 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
 
     if (hasSecondary) {
         _secondaryButton.frame = CGRectMake(0, y + 12, width, 20);
+        y += 32;
+    }
+    if (hasTertiary) {
+        _tertiaryButton.frame = CGRectMake(0, y + 10, width, 20);
     }
 }
 
@@ -676,7 +781,11 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
     } completion:nil];
 }
 
-- (void)noop:(__unused id)sender { [self dismissSheet]; }
+- (void)noop:(__unused id)sender {
+    void (^handler)(void) = self.dismissHandler;
+    if (handler) handler();
+    [self dismissSheet];
+}
 
 - (NSAttributedString *)attributedBody:(NSString *)text {
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
@@ -695,8 +804,11 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
     [_primaryButton setTitle:self.primaryTitle ?: @"好" forState:UIControlStateNormal];
     [_secondaryButton setTitle:(self.secondaryTitle ?: @"")
                       forState:UIControlStateNormal];
+    [_tertiaryButton setTitle:(self.tertiaryTitle ?: @"")
+                     forState:UIControlStateNormal];
     _metaLabel.hidden = (self.meta.length == 0);
     _secondaryButton.hidden = (self.secondaryTitle.length == 0);
+    _tertiaryButton.hidden = (self.tertiaryTitle.length == 0);
     [self.view setNeedsLayout];
 }
 
@@ -707,6 +819,11 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
 
 - (void)secondaryTapped:(__unused id)sender {
     void (^handler)(void) = self.secondaryHandler;
+    if (handler) handler();
+}
+
+- (void)tertiaryTapped:(__unused id)sender {
+    void (^handler)(void) = self.tertiaryHandler;
     if (handler) handler();
 }
 
@@ -731,6 +848,8 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
     self.bodyText = body;
     self.primaryTitle = primaryTitle;
     self.secondaryTitle = secondaryTitle;
+    self.tertiaryTitle = nil;
+    self.tertiaryHandler = nil;
     [self applyContent];
     [UIView animateWithDuration:0.18 animations:^{
         [self.view layoutIfNeeded];
@@ -743,6 +862,7 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
 
 @interface AMProjCrashBanner : UIView
 @property (nonatomic, copy) void (^openHandler)(void);
+@property (nonatomic, copy) void (^dismissHandler)(void);
 - (void)setUnconfirmedExit:(BOOL)unconfirmed;
 - (void)showInWindow:(UIWindow *)window;
 - (void)hide;
@@ -794,6 +914,11 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
             initWithTarget:self action:@selector(openTapped:)];
         [self addGestureRecognizer:tap];
+
+        UISwipeGestureRecognizer *swipeUp = [[UISwipeGestureRecognizer alloc]
+            initWithTarget:self action:@selector(swipedUp:)];
+        swipeUp.direction = UISwipeGestureRecognizerDirectionUp;
+        [self addGestureRecognizer:swipeUp];
     }
     return self;
 }
@@ -838,6 +963,12 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary);
 
 - (void)openTapped:(__unused id)sender {
     void (^handler)(void) = self.openHandler;
+    [self hide];
+    if (handler) handler();
+}
+
+- (void)swipedUp:(__unused id)sender {
+    void (^handler)(void) = self.dismissHandler;
     [self hide];
     if (handler) handler();
 }
@@ -899,8 +1030,9 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary) {
                                 primaryTitle:@"好" secondaryTitle:nil];
                 target.primaryHandler = ^{ [target dismissSheet]; };
             } else {
+                AMProjCrashMarkReportAcknowledged(path, @"upload_failed");
                 [target showStateWithHeadline:@"没发出去" meta:@""
-                                    bodyText:messageText ?: @"网络不太好，稍后再试一次。"
+                                    bodyText:messageText ?: @"网络不太好，日志已保留在本地，稍后可在「猫鹤账户 → 崩溃日志」补发。"
                                 primaryTitle:@"重试" secondaryTitle:@"复制日志"];
                 __weak AMProjCrashSheet *retrySheet = target;
                 target.primaryHandler = ^{
@@ -920,47 +1052,89 @@ static void AMProjCrashUploadLog(AMProjCrashSheet *sheet, NSString *summary) {
 
 #pragma mark - 入口
 
-static void AMProjCrashPresentSheet(NSString *reportText, NSString *summary) {
-    UIViewController *presenter = AMProjCrashTopViewController();
+static void AMProjCrashPresentSheetFrom(UIViewController *explicitPresenter,
+                                        NSString *reportText, NSString *summary,
+                                        BOOL manualMode) {
+    UIViewController *presenter = explicitPresenter ?: AMProjCrashTopViewController();
     if (!presenter || presenter.presentedViewController) return;
 
+    NSString *reportPath = AMProjCrashReporterPendingReportPath();
+    BOOL isDemo = AMProjCrashReportIsDemo(reportPath);
+    void (^acknowledge)(NSString *) = ^(NSString *action) {
+        if (!isDemo && reportPath.length) {
+            AMProjCrashMarkReportAcknowledged(reportPath, action);
+        }
+    };
+
     AMProjCrashSheet *sheet = [[AMProjCrashSheet alloc] init];
-    BOOL unconfirmed = AMProjCrashIsUnconfirmedExit(reportText);
-    sheet.headline = unconfirmed ? @"上次意外退出了" : @"上次崩溃了";
-    sheet.meta = summary;
-    sheet.bodyText = unconfirmed
-        ? @"上次运行没有正常结束，也可能与系统回收、手动关闭或覆盖更新有关，暂时不能确定是闪退。\n"
-          @"可以发送日志帮助排查，不含你的作品内容。"
-        : @"崩溃时的状态已经记录下来了。发送日志可以帮助我们排查问题。\n"
-          @"只包含崩溃位置、机型和最近的操作，不含你的作品内容。";
-    sheet.primaryTitle = @"发送日志";
-    sheet.secondaryTitle = @"以后再说";
+    if (manualMode) {
+        sheet.headline = @"保留的崩溃日志";
+        sheet.meta = summary;
+        sheet.bodyText = @"该日志来自上次真实崩溃，不含你的作品内容。\n"
+                         @"你可以现在发送给猫鹤、复制内容，或手动清除本地记录。";
+        sheet.primaryTitle = @"发送日志";
+        sheet.secondaryTitle = @"复制日志";
+        sheet.tertiaryTitle = @"清除本地日志";
+    } else {
+        sheet.headline = @"上次崩溃了";
+        sheet.meta = summary;
+        sheet.bodyText = @"崩溃时的状态已经记录下来了。发送日志可以帮助我们排查问题。\n"
+                         @"只包含崩溃位置、机型和最近的操作，不含你的作品内容。\n"
+                         @"暂不发送时日志仍会保留，稍后可在「猫鹤账户 → 崩溃日志」查看或补发。";
+        sheet.primaryTitle = @"发送日志";
+        sheet.secondaryTitle = @"暂不发送";
+        sheet.tertiaryTitle = nil;
+    }
 
     __weak AMProjCrashSheet *weakSheet = sheet;
-    sheet.primaryHandler = ^{
-        AMProjCrashNote(@"prompt: 用户选择发送日志");
-        AMProjCrashUploadLog(weakSheet, summary);
-    };
-    sheet.secondaryHandler = ^{
-        [NSUserDefaults.standardUserDefaults
-            setDouble:([NSDate date].timeIntervalSince1970 + 24 * 60 * 60)
-               forKey:@"amproj_crash_prompt_snooze_until"];
-        AMProjCrashNote(@"prompt: 用户选择以后再说");
-        [weakSheet dismissSheet];
-    };
     sheet.copyHandler = ^{
         UIPasteboard.generalPasteboard.string = reportText;
+        acknowledge(@"copy");
         AMProjCrashNote(@"prompt: 用户复制日志");
         AMProjCrashSheet *target = weakSheet;
         if (!target) return;
         [target showStateWithHeadline:@"已复制" meta:@""
-                            bodyText:@"日志全文已经在剪贴板，直接粘贴给猫鹤就行。"
+                            bodyText:@"日志全文已经在剪贴板，本地日志仍会保留，直接粘贴给猫鹤就行。"
                         primaryTitle:@"好" secondaryTitle:nil];
         target.primaryHandler = ^{ [target dismissSheet]; };
     };
-    (void)reportText;
+    sheet.primaryHandler = ^{
+        AMProjCrashNote(@"prompt: 用户选择发送日志");
+        AMProjCrashUploadLog(weakSheet, summary);
+    };
+    if (manualMode) {
+        sheet.secondaryHandler = sheet.copyHandler;
+        sheet.tertiaryHandler = ^{
+            AMProjCrashReporterDiscardPending();
+            AMProjCrashNote(@"prompt: 用户手动清除本地崩溃日志");
+            [weakSheet dismissSheet];
+        };
+    } else {
+        sheet.secondaryHandler = ^{
+            acknowledge(@"defer");
+            AMProjCrashNote(@"prompt: 用户选择暂不发送");
+            [weakSheet dismissSheet];
+        };
+    }
+    sheet.dismissHandler = ^{
+        acknowledge(@"dismiss");
+        AMProjCrashNote(@"prompt: 用户关闭崩溃日志抽屉");
+    };
 
     [presenter presentViewController:sheet animated:YES completion:nil];
+}
+
+void AMProjCrashReporterPresentManualSheetFrom(UIViewController *presenter) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AMProjCrashReporterPresentManualSheetFrom(presenter);
+        });
+        return;
+    }
+    if (!AMProjCrashReporterHasRealReport()) return;
+    NSString *reportText = AMProjCrashReporterPendingReportText() ?: @"";
+    NSString *summary = AMProjCrashSummaryLine(reportText);
+    AMProjCrashPresentSheetFrom(presenter, reportText, summary, YES);
 }
 
 static UIWindow *AMProjCrashKeyWindow(void) {
@@ -979,14 +1153,20 @@ static UIWindow *AMProjCrashKeyWindow(void) {
 }
 
 void AMProjCrashReporterPresentPromptIfNeeded(void) {
-    // 横幅已经在屏幕上就不再叠一条；已经收起或关掉时允许重新出现——
-    // 闪退设备重启后错过了 20 秒，切出去再回来还能再看到。
     if (gAMProjCrashBanner && gAMProjCrashBanner.superview) return;
-    if (!AMProjCrashReporterHasPendingReport()) return;
-    // 横幅自己 12 秒后收起，不写 snooze；只有在抽屉里点「以后再说」才静默 24h。
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSTimeInterval snoozeUntil = [defaults doubleForKey:@"amproj_crash_prompt_snooze_until"];
-    if (snoozeUntil > [NSDate date].timeIntervalSince1970) return;
+    if (gAMProjCrashPromptShown) return;
+    NSString *reportPath = AMProjCrashReporterPendingReportPath();
+    if (!reportPath.length) return;
+    BOOL isDemo = AMProjCrashReportIsDemo(reportPath);
+    if (!isDemo) {
+        if (AMProjCrashReportIsUncleanExit(reportPath)) {
+            [[NSFileManager defaultManager] removeItemAtPath:reportPath error:NULL];
+            return;
+        }
+        // 已由用户确认过（暂不发送 / 关闭 / 复制 / 上传失败关闭）的同一份真实崩溃报告，
+        // 切前后台或重启后不再反复自动弹窗骚扰，但保留原文件供手动入口查看。
+        if (AMProjCrashIsReportAcknowledged(reportPath)) return;
+    }
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             AMProjCrashReporterPresentPromptIfNeeded();
@@ -996,7 +1176,6 @@ void AMProjCrashReporterPresentPromptIfNeeded(void) {
 
     UIWindow *window = AMProjCrashKeyWindow();
     if (!window) {
-        // 窗口还没就绪：3 秒后再试，最多重试 5 次。
         static NSInteger retries = 0;
         if (retries < 5) {
             retries++;
@@ -1014,10 +1193,16 @@ void AMProjCrashReporterPresentPromptIfNeeded(void) {
 
     [gAMProjCrashBanner removeFromSuperview];
     AMProjCrashBanner *banner = [[AMProjCrashBanner alloc] initWithFrame:CGRectZero];
-    [banner setUnconfirmedExit:AMProjCrashIsUnconfirmedExit(reportText)];
+    [banner setUnconfirmedExit:NO];
     banner.openHandler = ^{
         AMProjCrashNote(@"prompt: 打开详情");
-        AMProjCrashPresentSheet(reportText, summary);
+        AMProjCrashPresentSheetFrom(nil, reportText, summary, NO);
+    };
+    banner.dismissHandler = ^{
+        if (!isDemo) {
+            AMProjCrashMarkReportAcknowledged(reportPath, @"banner_swipe");
+        }
+        AMProjCrashNote(@"prompt: 用户上划关闭崩溃横幅");
     };
     gAMProjCrashBanner = banner;
     [banner showInWindow:window];

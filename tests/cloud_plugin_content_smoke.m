@@ -15,9 +15,11 @@ extern CCCryptorStatus CCCryptorGCMOneshotDecrypt(CCAlgorithm, const void *, siz
     void *, const void *, size_t);
 // AMPROJ_CRYPTO_DECLARATIONS
 
-static NSURL *root, *caches, *cloudResource, *bundleResource;
+static NSURL *root, *caches, *cloudResource, *bundleResource, *bundledEffectsDir;
 static NSData *contentKey;
 static NSArray<NSURL *> *cloudResources;
+static BOOL AMCloudServingCacheWiped = NO;
+static BOOL testAuthorized = YES;
 
 @interface AMContentTestFileManager : NSFileManager @end
 @implementation AMContentTestFileManager
@@ -33,6 +35,8 @@ static NSFileManager *AMTestManager(void) {
     return manager;
 }
 static NSURL *AMCloudPluginsRootURL(void) { return root; }
+static NSURL *AMCloudPluginsBundledEffectsURL(void) { return bundledEffectsDir; }
+static BOOL AMCloudPluginsIsAuthorizedForServing(void) { return testAuthorized; }
 static NSData *AMCloudPluginsContentKey(void) { return contentKey; }
 static NSError *AMCloudPluginsValidationError(NSString *message) {
     return [NSError errorWithDomain:@"Test" code:1
@@ -129,8 +133,49 @@ int main(int argc, const char *argv[]) {
         assert([[NSData dataWithContentsOfURL:cloudResource] isEqual:stored]);
         AMCloudPluginsWipeServingCache();
         assert(![AMTestManager() fileExistsAtPath:served.path]);
-        assert([AMCloudPluginsServingURLForCloudURL(cloudResource) isEqual:served]);
+        // 退后台清空后，未授权时禁止恢复；授权有效回前台时原路径无损还原（含缩略图）。
+        testAuthorized = NO;
+        AMCloudPluginsRestoreServingCacheIfNeeded();
+        assert(![AMTestManager() fileExistsAtPath:served.path]);
+        assert(![AMTestManager() fileExistsAtPath:servedThumbnail.path]);
+        testAuthorized = YES;
+        AMCloudPluginsRestoreServingCacheIfNeeded();
+        assert([[NSData dataWithContentsOfURL:served] isEqual:xml]);
         assert([[NSData dataWithContentsOfURL:servedThumbnail] isEqual:thumbnail]);
+        assert([AMCloudPluginsServingURLForCloudURL(cloudResource) isEqual:served]);
+        // 验证平级缩略图（毛刺效果/像素故障/Glitch/光学补偿真实形态）与 ./ 前缀及 BuiltinEffects/ 前缀。
+        NSURL *flatXML = [root URLByAppendingPathComponent:@"catalog/BuiltinEffects/autfeng-burr.xml"];
+        NSURL *flatPNG = [root URLByAppendingPathComponent:@"catalog/BuiltinEffects/autfeng-mcxg.png"];
+        NSData *flatXMLPlain = [@"<effect id='com.autfeng.effects.burr' thumb='autfeng-mcxg.png'/>"
+            dataUsingEncoding:NSUTF8StringEncoding];
+        writeData(AMCloudPluginsEncryptContentData(flatXMLPlain, nil), flatXML);
+        writeData(AMCloudPluginsEncryptContentData(thumbnail, nil), flatPNG);
+        NSURL *servedFlat = AMCloudPluginsServingURLForCloudURL(flatXML);
+        assert(servedFlat && ![servedFlat isEqual:flatXML]);
+        NSURL *servedFlatThumb = [servedFlat.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"autfeng-mcxg.png"];
+        assert([[NSData dataWithContentsOfURL:servedFlatThumb] isEqual:thumbnail]);
+        AMCloudPluginsWipeServingCache();
+        assert(![AMTestManager() fileExistsAtPath:servedFlatThumb.path]);
+        AMCloudPluginsRestoreServingCacheIfNeeded();
+        assert([[NSData dataWithContentsOfURL:servedFlatThumb] isEqual:thumbnail]);
+        // 竞态验证：冷装/清缓存时明文 XML + 已加密 PNG，或明文 XML+PNG 随后后台原地加密，
+        // Serving 路径仍稳定在 Caches 明文副本，绝不回落到被原地加密成 AMPE1 的源目录。
+        NSURL *raceXML = [root URLByAppendingPathComponent:@"catalog/BuiltinEffects/race.xml"];
+        NSURL *racePNG = [root URLByAppendingPathComponent:@"catalog/BuiltinEffects/race.png"];
+        NSData *raceXMLPlain = [@"<effect id='com.autfeng.effects.race' thumb='./race.png'/>"
+            dataUsingEncoding:NSUTF8StringEncoding];
+        writeData(raceXMLPlain, raceXML);
+        writeData(AMCloudPluginsEncryptContentData(thumbnail, nil), racePNG);
+        NSURL *servedRace = AMCloudPluginsServingURLForCloudURL(raceXML);
+        assert(servedRace && ![servedRace isEqual:raceXML]);
+        NSURL *servedRaceThumb = [servedRace.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@"race.png"];
+        assert([[NSData dataWithContentsOfURL:servedRaceThumb] isEqual:thumbnail]);
+        // 原地加密 raceXML 后，明文哈希目录键保持完全一致。
+        writeData(AMCloudPluginsEncryptContentData(raceXMLPlain, nil), raceXML);
+        assert([AMCloudPluginsServingURLForCloudURL(raceXML) isEqual:servedRace]);
+        AMCloudPluginsClearServedRegistry();
         NSData *updatedThumbnail = hex(@"89504e470d0a1a0a00");
         writeData(AMCloudPluginsEncryptContentData(updatedThumbnail, nil), cloudThumbnail);
         NSURL *updatedThumbXML = AMCloudPluginsServingURLForCloudURL(cloudResource);
@@ -162,8 +207,11 @@ int main(int argc, const char *argv[]) {
         bundleResource = [temporary URLByAppendingPathComponent:@"bundle/lens.xml"];
         writeData(xml, bundleResource);
         assert([AMCloudPluginsServingURLForCloudURL(bundleResource) isEqual:bundleResource]);
+        // 云根目录下的明文文件也必须经 Serving 副本交付，避免后台加密竞态。
         writeData(xml, cloudResource);
-        assert([AMCloudPluginsServingURLForCloudURL(cloudResource) isEqual:cloudResource]);
+        NSURL *servedPlainCloud = AMCloudPluginsServingURLForCloudURL(cloudResource);
+        assert(servedPlainCloud && ![servedPlainCloud isEqual:cloudResource]);
+        assert([[NSData dataWithContentsOfURL:servedPlainCloud] isEqual:xml]);
         writeData(corrupt, cloudResource);
         assert(!AMCloudPluginsServingURLForCloudURL(cloudResource));
         assert(!AMCloudPluginsReadContentData(cloudResource));

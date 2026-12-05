@@ -877,8 +877,9 @@ static BOOL amproj_valueLooksLikeResource(NSString *value) {
     NSString *trimmed = [value stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!trimmed.length) return NO;
-    if ([trimmed hasPrefix:@"file://"] || [trimmed hasPrefix:@"/"] ||
-        [trimmed hasPrefix:@"amproj:"] || [trimmed hasPrefix:@"am-internal:"]) {
+    NSString *lower = trimmed.lowercaseString;
+    if ([lower hasPrefix:@"file://"] || [trimmed hasPrefix:@"/"] ||
+        [lower hasPrefix:@"amproj:"] || [lower hasPrefix:@"am-internal:"]) {
         return YES;
     }
     NSString *scheme = [NSURLComponents componentsWithString:trimmed].scheme.lowercaseString;
@@ -898,27 +899,13 @@ static BOOL amproj_valueLooksLikeResource(NSString *value) {
     return NO;
 }
 
-// AM 引擎自己的素材 URI 形如 am-internal:///<HASH>.<EXT>（真实工程包里的写法）。
-// 这类引用原样保留：文件按同名写进包里，URI 一个字符都不改，任何端点
-// （iOS / 安卓 / 二开版）都能按名字解析。
-static NSString *amproj_internalReferenceName(NSString *reference) {
-    if (![reference isKindOfClass:NSString.class] || reference.length <= 16) return nil;
-    if (![reference.lowercaseString hasPrefix:@"am-internal:///"]) return nil;
-    NSString *name = [reference substringFromIndex:@"am-internal:///".length];
-    if (!name.length || [name containsString:@"/"] || [name containsString:@"\\"] ||
-        [name containsString:@"?"] || [name containsString:@"#"] ||
-        [name hasPrefix:@"."]) {
-        return nil;
-    }
-    return name;
-}
-
 // 必须解析成功的引用（解析不到就说明包会缺件，直接失败）；
 // 其余"看起来像"的引用解析失败就跳过——它们可能只是文案里恰好带扩展名。
 static BOOL amproj_referenceIsRequired(NSString *reference) {
     if (!reference.length) return NO;
-    if ([reference hasPrefix:@"am-internal:"] || [reference hasPrefix:@"amproj:"] ||
-        [reference hasPrefix:@"file://"] || [reference hasPrefix:@"/"]) {
+    NSString *lower = reference.lowercaseString;
+    if ([lower hasPrefix:@"am-internal:"] || [lower hasPrefix:@"amproj:"] ||
+        [lower hasPrefix:@"file://"] || [reference hasPrefix:@"/"]) {
         return YES;
     }
     NSString *scheme = [NSURLComponents componentsWithString:reference].scheme.lowercaseString;
@@ -1905,13 +1892,18 @@ static NSDictionary<NSString *, NSURL *>* amproj_resolveInternalResources(
     amproj_purgeInternalResourceCache();
     NSFileManager *manager = NSFileManager.defaultManager;
     NSMutableOrderedSet<NSURL *> *roots = [NSMutableOrderedSet orderedSet];
-    // 导入包的字体装在 Library/dlfonts。放首位：dlfonts 只有几个文件，
-    // 秒级命中；Library 根的大目录（依赖、备份、缓存）会把 5 秒扫描预算
-    // 吃光，排在后面时字体扫描永远轮不到（r37 起实测复现）。
-    NSURL *dlfontsDirectory = [[manager URLsForDirectory:NSLibraryDirectory
-                                               inDomains:NSUserDomainMask].firstObject
-        URLByAppendingPathComponent:@"dlfonts" isDirectory:YES];
-    if (dlfontsDirectory) [roots addObject:dlfontsDirectory];
+    NSURL *libraryDirectory = [manager URLsForDirectory:NSLibraryDirectory
+                                              inDomains:NSUserDomainMask].firstObject;
+    // 字体与工程依赖放首位：dlfonts / project-dependencies / amproj-deps-backup /
+    // InternalResources 体积集中且秒级命中，避免 ApplicationSupport（上千个云插件）
+    // 或 Documents 先把 5 秒 / 50000 文件扫描预算耗光导致漏扫真实素材。
+    if (libraryDirectory) {
+        for (NSString *sub in @[@"dlfonts", @"project-dependencies", @"amproj-deps-backup"]) {
+            [roots addObject:[libraryDirectory URLByAppendingPathComponent:sub isDirectory:YES]];
+        }
+    }
+    NSURL *internalCacheDirectory = amproj_internalResourceCacheRoot();
+    if (internalCacheDirectory) [roots addObject:internalCacheDirectory];
     NSURL *XMLDirectory = XMLURL.URLByDeletingLastPathComponent;
     if (XMLDirectory) {
         [roots addObject:XMLDirectory];
@@ -1919,8 +1911,8 @@ static NSDictionary<NSString *, NSURL *>* amproj_resolveInternalResources(
             [roots addObject:[XMLDirectory URLByAppendingPathComponent:subdirectory isDirectory:YES]];
         }
     }
-    for (NSNumber *directory in @[@(NSApplicationSupportDirectory),
-                                   @(NSDocumentDirectory), @(NSLibraryDirectory)]) {
+    for (NSNumber *directory in @[@(NSDocumentDirectory),
+                                   @(NSApplicationSupportDirectory), @(NSLibraryDirectory)]) {
         NSURL *URL = [manager URLsForDirectory:directory.unsignedIntegerValue
                                       inDomains:NSUserDomainMask].firstObject;
         if (URL) [roots addObject:URL];
@@ -1996,11 +1988,19 @@ static NSDictionary<NSString *, NSURL *>* amproj_resolveInternalResources(
                 [enumerator skipDescendants];
                 continue;
             }
+            NSNumber *entryIsDirectory = nil;
+            [URL getResourceValue:&entryIsDirectory forKey:NSURLIsDirectoryKey error:nil];
+            if (entryIsDirectory.boolValue &&
+                ([URL.lastPathComponent isEqualToString:@"AMCloudPlugins"] ||
+                 [URL.lastPathComponent isEqualToString:@"AMCloudPluginsServe"] ||
+                 [URL.lastPathComponent isEqualToString:@"AMProjImports"] ||
+                 [URL.lastPathComponent isEqualToString:@"AMProjV865ProjectHandoff"])) {
+                [enumerator skipDescendants];
+                continue;
+            }
             NSString *path = URL.path.stringByStandardizingPath;
             if ([visitedPaths containsObject:path]) {
-                NSNumber *directory = nil;
-                [URL getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];
-                if (directory.boolValue) [enumerator skipDescendants];
+                if (entryIsDirectory.boolValue) [enumerator skipDescendants];
                 continue;
             }
             considerURL(URL);
@@ -2168,6 +2168,7 @@ static NSDictionary<NSString *, NSURL *>* amproj_resolveInternalResources(
 static NSURL* amproj_resolveResourceReference(NSString *reference, NSURL *XMLURL,
                                                NSDictionary<NSString *, NSURL *> *internalResources) {
     if (!reference.length) return nil;
+    NSString *lower = reference.lowercaseString;
     NSString *scheme = [NSURLComponents componentsWithString:reference].scheme.lowercaseString;
     if ([scheme hasPrefix:@"phasset-"]) return amproj_exportPhotoAsset(reference);
     if ([scheme isEqualToString:@"am-internal"] ||
@@ -2175,15 +2176,225 @@ static NSURL* amproj_resolveResourceReference(NSString *reference, NSURL *XMLURL
         return internalResources[reference];
     }
     NSURL *URL = nil;
-    if ([reference hasPrefix:@"file://"]) URL = [NSURL URLWithString:reference];
+    if ([lower hasPrefix:@"file://"]) URL = [NSURL URLWithString:reference];
     else if ([reference hasPrefix:@"/"]) URL = [NSURL fileURLWithPath:reference];
-    else if ([reference hasPrefix:@"amproj:"]) {
+    else if ([lower hasPrefix:@"amproj:"]) {
         NSString *relative = [reference substringFromIndex:@"amproj:".length];
         URL = [XMLURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:relative];
     } else if (![NSURL URLWithString:reference].scheme.length && reference.pathExtension.length) {
         URL = [XMLURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:reference];
     }
     return URL.isFileURL ? URL.URLByStandardizingPath : nil;
+}
+
+static BOOL amproj_exportXMLIsWhitespace(unichar character) {
+    return character == ' ' || character == '\t' || character == '\r' || character == '\n';
+}
+
+static NSString *amproj_exportXMLDecodeEntities(NSString *value) {
+    if (!value.length || [value rangeOfString:@"&"].location == NSNotFound) return value;
+    NSMutableString *decoded = [value mutableCopy];
+    [decoded replaceOccurrencesOfString:@"&quot;" withString:@"\"" options:0 range:NSMakeRange(0, decoded.length)];
+    [decoded replaceOccurrencesOfString:@"&apos;" withString:@"'" options:0 range:NSMakeRange(0, decoded.length)];
+    [decoded replaceOccurrencesOfString:@"&lt;" withString:@"<" options:0 range:NSMakeRange(0, decoded.length)];
+    [decoded replaceOccurrencesOfString:@"&gt;" withString:@">" options:0 range:NSMakeRange(0, decoded.length)];
+    [decoded replaceOccurrencesOfString:@"&amp;" withString:@"&" options:0 range:NSMakeRange(0, decoded.length)];
+    return decoded;
+}
+
+static NSString *amproj_exportXMLAttributeValue(NSString *tag, NSString *attributeName,
+                                                NSRange *valueRangeOut) {
+    if (valueRangeOut) *valueRangeOut = NSMakeRange(NSNotFound, 0);
+    if (!tag.length || !attributeName.length) return nil;
+    NSUInteger cursor = 0;
+    while (cursor < tag.length && [tag characterAtIndex:cursor] != '<') cursor++;
+    if (cursor >= tag.length) return nil;
+    cursor++;
+    while (cursor < tag.length && !amproj_exportXMLIsWhitespace([tag characterAtIndex:cursor]) &&
+           [tag characterAtIndex:cursor] != '/' && [tag characterAtIndex:cursor] != '>') {
+        cursor++;
+    }
+    while (cursor < tag.length) {
+        while (cursor < tag.length && amproj_exportXMLIsWhitespace([tag characterAtIndex:cursor])) cursor++;
+        if (cursor >= tag.length) return nil;
+        unichar ch = [tag characterAtIndex:cursor];
+        if (ch == '/' || ch == '>') return nil;
+        NSUInteger nameStart = cursor;
+        while (cursor < tag.length) {
+            ch = [tag characterAtIndex:cursor];
+            if (amproj_exportXMLIsWhitespace(ch) || ch == '=' || ch == '/' || ch == '>') break;
+            cursor++;
+        }
+        if (cursor == nameStart) return nil;
+        NSRange nameRange = NSMakeRange(nameStart, cursor - nameStart);
+        while (cursor < tag.length && amproj_exportXMLIsWhitespace([tag characterAtIndex:cursor])) cursor++;
+        if (cursor >= tag.length || [tag characterAtIndex:cursor] != '=') return nil;
+        cursor++;
+        while (cursor < tag.length && amproj_exportXMLIsWhitespace([tag characterAtIndex:cursor])) cursor++;
+        if (cursor >= tag.length) return nil;
+        unichar quote = [tag characterAtIndex:cursor];
+        if (quote != '\'' && quote != '"') return nil;
+        NSUInteger valueStart = ++cursor;
+        while (cursor < tag.length && [tag characterAtIndex:cursor] != quote) cursor++;
+        if (cursor >= tag.length) return nil;
+        NSString *name = [tag substringWithRange:nameRange];
+        if ([name caseInsensitiveCompare:attributeName] == NSOrderedSame) {
+            NSRange valueRange = NSMakeRange(valueStart, cursor - valueStart);
+            if (valueRangeOut) *valueRangeOut = valueRange;
+            return [tag substringWithRange:valueRange];
+        }
+        cursor++;
+    }
+    return nil;
+}
+
+static NSRange amproj_exportRootSceneTagRange(NSString *xml) {
+    NSUInteger cursor = 0;
+    if (xml.length && [xml characterAtIndex:0] == 0xfeff) cursor++;
+    while (cursor < xml.length) {
+        while (cursor < xml.length && amproj_exportXMLIsWhitespace([xml characterAtIndex:cursor])) cursor++;
+        if (cursor >= xml.length) return NSMakeRange(NSNotFound, 0);
+        NSRange remainder = NSMakeRange(cursor, xml.length - cursor);
+        if (remainder.length >= 2 &&
+            [xml compare:@"<?" options:0 range:NSMakeRange(cursor, 2)] == NSOrderedSame) {
+            NSRange end = [xml rangeOfString:@"?>" options:0 range:remainder];
+            if (end.location == NSNotFound) return NSMakeRange(NSNotFound, 0);
+            cursor = NSMaxRange(end);
+            continue;
+        }
+        if (remainder.length >= 4 &&
+            [xml compare:@"<!--" options:0 range:NSMakeRange(cursor, 4)] == NSOrderedSame) {
+            NSRange end = [xml rangeOfString:@"-->" options:0 range:remainder];
+            if (end.location == NSNotFound) return NSMakeRange(NSNotFound, 0);
+            cursor = NSMaxRange(end);
+            continue;
+        }
+        if (remainder.length >= 9 &&
+            [xml compare:@"<!DOCTYPE" options:NSCaseInsensitiveSearch
+                   range:NSMakeRange(cursor, 9)] == NSOrderedSame) {
+            NSUInteger idx = cursor + 9;
+            NSUInteger depth = 0;
+            unichar quote = 0;
+            for (; idx < xml.length; idx++) {
+                unichar ch = [xml characterAtIndex:idx];
+                if (quote) { if (ch == quote) quote = 0; continue; }
+                if (ch == '\'' || ch == '"') quote = ch;
+                else if (ch == '[') depth++;
+                else if (ch == ']' && depth) depth--;
+                else if (ch == '>' && depth == 0) { cursor = idx + 1; break; }
+            }
+            if (idx >= xml.length) return NSMakeRange(NSNotFound, 0);
+            continue;
+        }
+        break;
+    }
+    if (xml.length - cursor < 6 ||
+        [xml compare:@"<scene" options:0 range:NSMakeRange(cursor, 6)] != NSOrderedSame) {
+        return NSMakeRange(NSNotFound, 0);
+    }
+    NSUInteger idx = cursor + 6;
+    if (idx < xml.length) {
+        unichar boundary = [xml characterAtIndex:idx];
+        if (!amproj_exportXMLIsWhitespace(boundary) && boundary != '>' && boundary != '/') {
+            return NSMakeRange(NSNotFound, 0);
+        }
+    }
+    unichar quote = 0;
+    for (; idx < xml.length; idx++) {
+        unichar ch = [xml characterAtIndex:idx];
+        if (quote) { if (ch == quote) quote = 0; continue; }
+        if (ch == '\'' || ch == '"') quote = ch;
+        else if (ch == '>') return NSMakeRange(cursor, idx - cursor + 1);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+// 补齐跨端标准项目包必需的两项 XML 元数据：
+// 1. 仅给最外层根 <scene> 补 type="project"（不动嵌套 <embedScene> 的子 <scene>），
+//    避免 iOS 原生/旧版把它错导入为模板；
+// 2. 给所有引用 amproj:<name> 的 <media> 标签（含嵌套编组内）补齐/校正大写 SHA-1 sig，
+//    确保原版 iOS、旧版猫鹤 AM 与 Android AM 都能直接从包内加载全部素材。
+static NSString *amproj_normalizeExportedPackageXML(
+    NSString *xml, NSDictionary<NSString *, NSString *> *digestByArchiveName) {
+    if (!xml.length) return xml;
+    NSMutableString *working = [xml mutableCopy];
+    NSRange rootRange = amproj_exportRootSceneTagRange(working);
+    if (rootRange.location != NSNotFound) {
+        NSString *rootTag = [working substringWithRange:rootRange];
+        NSRange typeRange = NSMakeRange(NSNotFound, 0);
+        NSString *type = amproj_exportXMLAttributeValue(rootTag, @"type", &typeRange);
+        if (![type isEqualToString:@"project"]) {
+            if (typeRange.location != NSNotFound) {
+                [working replaceCharactersInRange:NSMakeRange(rootRange.location + typeRange.location,
+                                                              typeRange.length)
+                                       withString:@"project"];
+            } else {
+                NSUInteger insertAt = NSMaxRange(rootRange) - 1;
+                if ([rootTag hasSuffix:@"/>"]) insertAt--;
+                [working insertString:@" type=\"project\"" atIndex:insertAt];
+            }
+        }
+    }
+    NSMutableDictionary<NSString *, NSString *> *foldedDigests = [NSMutableDictionary dictionary];
+    [digestByArchiveName enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *digest, BOOL *stop) {
+        (void)stop;
+        NSString *folded = name.precomposedStringWithCanonicalMapping.lowercaseString;
+        if (folded.length && digest.length == CC_SHA1_DIGEST_LENGTH * 2) {
+            foldedDigests[folded] = digest.uppercaseString;
+        }
+    }];
+    NSRegularExpression *mediaRegex = [NSRegularExpression
+        regularExpressionWithPattern:@"<media\\b[^<>]*>"
+                             options:NSRegularExpressionCaseInsensitive error:nil];
+    if (!mediaRegex) return working;
+    NSArray<NSTextCheckingResult *> *matches = [mediaRegex matchesInString:working options:0
+                                                                     range:NSMakeRange(0, working.length)];
+    NSMutableArray<NSDictionary *> *ops = [NSMutableArray array];
+    for (NSTextCheckingResult *match in matches) {
+        NSRange tagRange = match.range;
+        NSString *tag = [working substringWithRange:tagRange];
+        NSString *rawURI = amproj_exportXMLAttributeValue(tag, @"uri", NULL);
+        NSString *decodedURI = amproj_exportXMLDecodeEntities(rawURI);
+        if (decodedURI.length <= @"amproj:".length ||
+            ![decodedURI.lowercaseString hasPrefix:@"amproj:"]) continue;
+        NSString *archiveName = [decodedURI substringFromIndex:@"amproj:".length];
+        NSString *expectedSHA1 = digestByArchiveName[archiveName] ?:
+            foldedDigests[archiveName.precomposedStringWithCanonicalMapping.lowercaseString];
+        if (expectedSHA1.length != CC_SHA1_DIGEST_LENGTH * 2) continue;
+        NSRange sigRange = NSMakeRange(NSNotFound, 0);
+        NSString *currentSig = amproj_exportXMLAttributeValue(tag, @"sig", &sigRange);
+        if (sigRange.location != NSNotFound) {
+            if (![currentSig isEqualToString:expectedSHA1]) {
+                [ops addObject:@{
+                    @"location": @(tagRange.location + sigRange.location),
+                    @"length": @(sigRange.length),
+                    @"replacement": expectedSHA1
+                }];
+            }
+        } else {
+            NSUInteger insertAt = NSMaxRange(tagRange) - 1;
+            if ([tag hasSuffix:@"/>"]) insertAt--;
+            else if (![tag hasSuffix:@">"]) continue;
+            [ops addObject:@{
+                @"location": @(insertAt),
+                @"length": @0,
+                @"replacement": [NSString stringWithFormat:@" sig=\"%@\"", expectedSHA1]
+            }];
+        }
+    }
+    [ops sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+        NSUInteger a = [left[@"location"] unsignedIntegerValue];
+        NSUInteger b = [right[@"location"] unsignedIntegerValue];
+        if (a > b) return NSOrderedAscending;
+        if (a < b) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (NSDictionary *op in ops) {
+        [working replaceCharactersInRange:NSMakeRange([op[@"location"] unsignedIntegerValue],
+                                                      [op[@"length"] unsignedIntegerValue])
+                               withString:op[@"replacement"]];
+    }
+    return working;
 }
 
 static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL *XMLURL,
@@ -2200,6 +2411,7 @@ static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL
     }
 
     NSMutableDictionary<NSString *, NSURL *> *resources = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *digestByArchiveName = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *sourceNames = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *sourceDigests = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *digestNames = [NSMutableDictionary dictionary];
@@ -2254,21 +2466,9 @@ static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL
             skippedOptional++;
             continue;
         }
-        NSString *internalName = amproj_internalReferenceName(reference);
-        if (internalName.length) {
-            // 原生 am-internal:/// 引用：按原名入包，不改写 URI。
-            if (!resources[internalName]) {
-                resources[internalName] = source;
-            } else if (![resources[internalName].path isEqualToString:source.path]) {
-                amproj_logCriticalEvent(@"direct.archive_name_collision", @{
-                    @"name": internalName
-                });
-            }
-            // 同一个文件如果还被 file:// 之类引用着，走同一条命名，避免包里
-            // 出现两份同内容文件（manifest 对重复 SHA1 会直接拒绝）。
-            sourceNames[source.path] = internalName;
-            continue;
-        }
+        // 所有跨端导出包（Android AM / 原版 iOS AM / 旧版猫鹤 AM）统一通过
+        // amproj:<UPPERCASE_SHA1>.<lowercase_ext> 识别包内素材，并按真实内容 SHA-1
+        // 去重，确保 manifest.txt 无重复、嵌套编组与全部图层引用完整自洽。
         NSString *sourceKey = source.path;
         NSString *archiveName = sourceNames[sourceKey];
         if (!archiveName) {
@@ -2279,13 +2479,12 @@ static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL
                      source.lastPathComponent ?: reference]);
                 return nil;
             }
+            digest = digest.uppercaseString;
             sourceDigests[sourceKey] = digest;
             archiveName = digestNames[digest];
             if (!archiveName) {
-                // 非原生引用（file://、phasset-、相对路径）统一改写成引擎认识的
-                // am-internal:///<SHA1>.<EXT>：哈希用大写十六进制，扩展名沿用原文件。
-                NSString *base = digest.uppercaseString;
-                NSString *extension = source.pathExtension;
+                NSString *base = digest;
+                NSString *extension = source.pathExtension.lowercaseString;
                 if (extension.length) base = [base stringByAppendingPathExtension:extension];
                 archiveName = base;
                 while (resources[archiveName]) {
@@ -2297,16 +2496,29 @@ static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL
                         stringByAppendingPathExtension:extension];
                 }
                 resources[archiveName] = source;
+                digestByArchiveName[archiveName] = digest;
                 digestNames[digest] = archiveName;
             }
             sourceNames[sourceKey] = archiveName;
         }
+        NSString *amprojURI = [@"amproj:" stringByAppendingString:archiveName];
         NSString *escapedOriginal = amproj_escapeXML(reference, YES);
-        NSString *escapedReplacement = amproj_escapeXML(
-            [@"am-internal:///" stringByAppendingString:archiveName], YES);
+        NSString *escapedReplacement = amproj_escapeXML(amprojURI, YES);
+        NSUInteger replaced = 0;
         if (escapedOriginal.length) {
-            [rewritten replaceOccurrencesOfString:escapedOriginal withString:escapedReplacement
-                                          options:0 range:NSMakeRange(0, rewritten.length)];
+            replaced = [rewritten replaceOccurrencesOfString:escapedOriginal
+                                                  withString:escapedReplacement
+                                                     options:0
+                                                       range:NSMakeRange(0, rewritten.length)];
+        }
+        if (replaced == 0) {
+            NSString *looseOriginal = amproj_escapeXML(reference, NO);
+            if (looseOriginal.length && ![looseOriginal isEqualToString:escapedOriginal]) {
+                [rewritten replaceOccurrencesOfString:looseOriginal
+                                           withString:amproj_escapeXML(amprojURI, NO)
+                                              options:0
+                                                range:NSMakeRange(0, rewritten.length)];
+            }
         }
     }
     if (skippedOptional) {
@@ -2314,13 +2526,31 @@ static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL
             @"count": @(skippedOptional)
         });
     }
-    // r140：改写完再做一次"缺件检查"。只要有必须解析的引用还留在 XML 里，
-    // 就说明这个包里必然有素材缺失（安卓端表现就是部分叠层消失）。
-    // 宁可让导出失败并说清楚，也不要交出一个悄悄缺图的包。
+    NSString *normalizedXML = amproj_normalizeExportedPackageXML(rewritten, digestByArchiveName);
+    NSData *rewrittenData = [normalizedXML dataUsingEncoding:NSUTF8StringEncoding];
+    // 导出终检：确认 XML 语法仍完整，且零残留 am-internal:/file:///phasset-，
+    // 且每一条 amproj:<name> 都真实存在于待写入资源表中。
+    AMProjXMLProbe *after = amproj_probeXML(rewrittenData);
+    if (!after) {
+        if (error) *error = amproj_directError(20, @"Normalized export XML is invalid");
+        return nil;
+    }
+    NSMutableSet<NSString *> *foldedResourceNames = [NSMutableSet setWithCapacity:resources.count];
+    for (NSString *entryName in resources) {
+        NSString *folded = entryName.precomposedStringWithCanonicalMapping.lowercaseString;
+        if (folded.length) [foldedResourceNames addObject:folded];
+    }
     NSUInteger unresolved = 0;
-    AMProjXMLProbe *after = amproj_probeXML([rewritten dataUsingEncoding:NSUTF8StringEncoding]);
     for (NSString *reference in after.resourceReferences) {
-        if (amproj_internalReferenceName(reference).length) continue;   // 已按原生写法落包
+        NSString *lower = reference.lowercaseString;
+        if ([lower hasPrefix:@"amproj:"]) {
+            NSString *entryName = [reference substringFromIndex:@"amproj:".length];
+            NSString *folded = entryName.precomposedStringWithCanonicalMapping.lowercaseString;
+            if (!resources[entryName] && (!folded.length || ![foldedResourceNames containsObject:folded])) {
+                unresolved++;
+            }
+            continue;
+        }
         if (amproj_referenceIsRequired(reference)) unresolved++;
     }
     if (unresolved) {
@@ -2333,7 +2563,6 @@ static NSDictionary* amproj_collectResourcesAndRewriteXML(NSData *xmlData, NSURL
             @"请确认这些素材仍在本地后重试。", (unsigned long)unresolved]);
         return nil;
     }
-    NSData *rewrittenData = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
     return @{@"xml": rewrittenData ?: xmlData, @"resources": resources, @"probe": probe};
 }
 
@@ -3892,6 +4121,9 @@ static NSString *amproj_latestImportErrorMessage = nil;
 static NSString *amproj_latestImportErrorTitle = nil;
 static NSUInteger amproj_importErrorGeneration = 0;
 static BOOL amproj_latestImportErrorOffersPicker = YES;
+static __weak UIAlertController *amproj_activeImportErrorAlert = nil;
+static NSString *amproj_lastImportErrorKey = nil;
+static CFAbsoluteTime amproj_lastImportErrorDismissedAt = 0;
 static NSURL *amproj_retryImportURL = nil;
 static NSString *amproj_retryImportName = nil;
 static __thread NSUInteger amproj_openURLForwardDepth = 0;
@@ -3907,6 +4139,8 @@ static __thread NSUInteger amproj_sceneOpenURLForwardDepth = 0;
 static void amproj_tryDispatchPendingImport(NSUInteger generation);
 static void amproj_activateNextPendingImport(void);
 static void amproj_resumeQueuedImports(NSString *source);
+static void amproj_removeFailedDeferredLaunchCandidateForURL(NSURL *URL, NSString *source);
+static void amproj_dismissImportStatusBanner(void);
 static void amproj_queuePreparedImport(NSURL *URL, NSString *originalName,
                                        NSString *transactionID);
 static void amproj_retryDeferredLaunchImportCandidates(void);
@@ -4269,6 +4503,49 @@ static BOOL amproj_claimImportFingerprint(NSString *transactionID, NSURL *archiv
 
 // 自动收件箱扫描只尝试同一份失败文件一次；用户主动重试不受此记录限制。
 // 使用新鲜文件属性识别替换/修改，避免 NSURL 属性缓存把新文件误判为旧失败项。
+// 同时双写到 Library/AMProjExport.failedimports.plist 原子文件，规避真机上
+// NSUserDefaults 进程被划掉后未落盘导致重启反复重播旧失败文件的问题。
+static NSURL *amproj_failedAutomaticImportsFileURL(void) {
+    NSURL *library = [NSFileManager.defaultManager URLsForDirectory:NSLibraryDirectory
+                                                          inDomains:NSUserDomainMask].firstObject;
+    return [library URLByAppendingPathComponent:@"AMProjExport.failedimports.plist"];
+}
+
+static NSMutableDictionary *amproj_loadFailedAutomaticImportRecordsLocked(NSUserDefaults *defaults) {
+    NSMutableDictionary *records = [NSMutableDictionary dictionary];
+    if (defaults == NSUserDefaults.standardUserDefaults) {
+        NSURL *fileURL = amproj_failedAutomaticImportsFileURL();
+        NSData *data = fileURL ? [NSData dataWithContentsOfURL:fileURL options:0 error:nil] : nil;
+        if (data.length) {
+            id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                                 options:NSPropertyListImmutable
+                                                                  format:NULL error:nil];
+            if ([plist isKindOfClass:NSDictionary.class]) {
+                [records addEntriesFromDictionary:(NSDictionary *)plist];
+            }
+        }
+    }
+    NSDictionary *fromDefaults = [defaults dictionaryForKey:@"amproj_import_failed_inbox_v1"];
+    if ([fromDefaults isKindOfClass:NSDictionary.class]) {
+        [records addEntriesFromDictionary:fromDefaults];
+    }
+    return records;
+}
+
+static void amproj_saveFailedAutomaticImportRecordsLocked(NSDictionary *records,
+                                                          NSUserDefaults *defaults) {
+    [defaults setObject:records forKey:@"amproj_import_failed_inbox_v1"];
+    if (defaults == NSUserDefaults.standardUserDefaults) {
+        NSURL *fileURL = amproj_failedAutomaticImportsFileURL();
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:records
+                                                                  format:NSPropertyListBinaryFormat_v1_0
+                                                                 options:0 error:nil];
+        if (fileURL && data.length) {
+            [data writeToURL:fileURL options:NSDataWritingAtomic error:nil];
+        }
+    }
+}
+
 static NSDictionary *amproj_automaticImportFileIdentity(NSURL *URL) {
     if (!URL.isFileURL) return nil;
     NSString *path = URL.URLByStandardizingPath.path;
@@ -4288,7 +4565,7 @@ static BOOL amproj_shouldSkipFailedAutomaticImport(NSURL *URL,
     NSDictionary *identity = amproj_automaticImportFileIdentity(URL);
     if (!identity) return NO;
     @synchronized (amproj_importDedupeLock()) {
-        NSDictionary *records = [defaults dictionaryForKey:@"amproj_import_failed_inbox_v1"];
+        NSDictionary *records = amproj_loadFailedAutomaticImportRecordsLocked(defaults);
         NSDictionary *record = records[identity[@"path"]];
         return [record isKindOfClass:NSDictionary.class] &&
             [identity isEqual:record[@"identity"]];
@@ -4299,10 +4576,9 @@ static void amproj_rememberFailedAutomaticImport(NSDictionary *identity,
                                                   NSUserDefaults *defaults) {
     if (!identity) return;
     @synchronized (amproj_importDedupeLock()) {
-        NSMutableDictionary *records = [[defaults dictionaryForKey:
-            @"amproj_import_failed_inbox_v1"] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *records = amproj_loadFailedAutomaticImportRecordsLocked(defaults);
         records[identity[@"path"]] = @{@"identity": identity, @"time": NSDate.date};
-        // 文件路径只保存在本机，最多保留 256 条，避免损坏文件堆积撑大偏好设置。
+        // 文件路径只保存在本机，最多保留 256 条，避免损坏文件堆积撑大存储。
         if (records.count > 256) {
             NSArray *keys = [records keysSortedByValueUsingComparator:
                 ^NSComparisonResult(id left, id right) {
@@ -4315,7 +4591,7 @@ static void amproj_rememberFailedAutomaticImport(NSDictionary *identity,
             [records removeObjectsForKeys:[keys subarrayWithRange:
                 NSMakeRange(0, records.count - 256)]];
         }
-        [defaults setObject:records forKey:@"amproj_import_failed_inbox_v1"];
+        amproj_saveFailedAutomaticImportRecordsLocked(records, defaults);
     }
 }
 
@@ -4323,12 +4599,11 @@ static void amproj_forgetFailedAutomaticImport(NSURL *URL,
                                                 NSUserDefaults *defaults) {
     if (!URL.isFileURL) return;
     @synchronized (amproj_importDedupeLock()) {
-        NSMutableDictionary *records = [[defaults dictionaryForKey:
-            @"amproj_import_failed_inbox_v1"] mutableCopy];
+        NSMutableDictionary *records = amproj_loadFailedAutomaticImportRecordsLocked(defaults);
         NSString *path = URL.URLByStandardizingPath.path;
         if (!records[path]) return;
         [records removeObjectForKey:path];
-        [defaults setObject:records forKey:@"amproj_import_failed_inbox_v1"];
+        amproj_saveFailedAutomaticImportRecordsLocked(records, defaults);
     }
 }
 
@@ -4764,6 +5039,20 @@ static void amproj_showImportStatusForTransaction(NSString *text, BOOL error,
 
 static void amproj_showImportStatus(NSString *text, BOOL error) {
     amproj_showImportStatusForTransaction(text, error, nil);
+}
+
+static void amproj_dismissImportStatusBanner(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        amproj_importStatusGeneration++;
+        amproj_visibleStatusTransactionID = nil;
+        amproj_importVisibleStageRank = 0;
+        UILabel *banner = [amproj_importStatusBanner isKindOfClass:UILabel.class]
+            ? amproj_importStatusBanner : nil;
+        if (banner) {
+            [banner removeFromSuperview];
+            amproj_importStatusBanner = nil;
+        }
+    });
 }
 
 static NSURL* amproj_importCacheRoot(void) {
@@ -6092,6 +6381,58 @@ static void amproj_presentImportDocumentPicker(void) {
     });
 }
 
+static BOOL amproj_controllerLooksLikeLaunchSplash(UIViewController *controller) {
+    if (!controller) return YES;
+    UIViewController *root = amproj_keyWindow().rootViewController;
+    for (UIViewController *candidate in @[controller, root ?: controller]) {
+        NSString *name = NSStringFromClass(candidate.class).lowercaseString ?: @"";
+        if ([name containsString:@"splash"] || [name containsString:@"launch"] ||
+            [name containsString:@"loading"] || [name containsString:@"startup"] ||
+            [name containsString:@"intro"]) {
+            return YES;
+        }
+    }
+    if (!root) return YES;
+    if ([root isKindOfClass:UITabBarController.class] ||
+        [root isKindOfClass:UINavigationController.class]) {
+        return NO;
+    }
+    for (UIViewController *child in root.childViewControllers) {
+        if ([child isKindOfClass:UITabBarController.class] ||
+            [child isKindOfClass:UINavigationController.class]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void amproj_finishFailedValidationCleanup(NSURL *incomingCleanupURL,
+                                                 NSURL *incomingURL,
+                                                 NSString *transactionID,
+                                                 BOOL clearRetry,
+                                                 NSString *resumeReason) {
+    if (incomingCleanupURL) {
+        [NSFileManager.defaultManager removeItemAtURL:incomingCleanupURL error:nil];
+    }
+    if (incomingURL) {
+        amproj_removeFailedDeferredLaunchCandidateForURL(incomingURL, resumeReason ?: @"validation_failed");
+    }
+    NSString *txSnapshot = [transactionID copy];
+    NSString *reasonSnapshot = [resumeReason copy] ?: @"validation_failed";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (clearRetry) {
+            amproj_retryImportURL = nil;
+            amproj_retryImportName = nil;
+        }
+        if (txSnapshot.length &&
+            [amproj_visibleStatusTransactionID isEqualToString:txSnapshot]) {
+            amproj_visibleStatusTransactionID = nil;
+            amproj_importVisibleStageRank = 0;
+        }
+        amproj_resumeQueuedImports(reasonSnapshot);
+    });
+}
+
 static void amproj_presentImportErrorAttempt(NSString *message,
                                              NSUInteger generation,
                                              NSUInteger attempt) {
@@ -6099,9 +6440,10 @@ static void amproj_presentImportErrorAttempt(NSString *message,
         ![message isEqualToString:amproj_latestImportErrorMessage]) return;
     UIViewController *presenter = amproj_topViewController(
         amproj_keyWindow().rootViewController);
+    BOOL splashNotReady = attempt < 40 && amproj_controllerLooksLikeLaunchSplash(presenter);
     if (!presenter || [presenter isKindOfClass:UIAlertController.class] ||
-        !presenter.view.window || presenter.presentedViewController) {
-        if (attempt < 300) {
+        !presenter.view.window || presenter.presentedViewController || splashNotReady) {
+        if (attempt < 48) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
                 amproj_presentImportErrorAttempt(message, generation, attempt + 1);
@@ -6109,9 +6451,10 @@ static void amproj_presentImportErrorAttempt(NSString *message,
         }
         return;
     }
+    NSString *title = amproj_latestImportErrorTitle.length
+        ? amproj_latestImportErrorTitle : @"无法导入 .amproj";
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:amproj_latestImportErrorTitle.length
-            ? amproj_latestImportErrorTitle : @"无法导入 .amproj"
+        alertControllerWithTitle:title
                          message:message
                   preferredStyle:UIAlertControllerStyleAlert];
     NSURL *retryURL = [amproj_retryImportURL copy];
@@ -6121,6 +6464,7 @@ static void amproj_presentImportErrorAttempt(NSString *message,
         [alert addAction:[UIAlertAction actionWithTitle:@"重试"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(__unused UIAlertAction *action) {
+            amproj_activeImportErrorAlert = nil;
             dispatch_async(amproj_importInboxQueue(), ^{
                 BOOL staged = NO;
                 amproj_handleIncomingProjectURLSafely(
@@ -6141,15 +6485,31 @@ static void amproj_presentImportErrorAttempt(NSString *message,
             XMLFailure ? @"选择 XML 文件" : @"选择项目包"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(__unused UIAlertAction *action) {
+            amproj_activeImportErrorAlert = nil;
+            amproj_dismissImportStatusBanner();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
                 amproj_presentImportDocumentPicker();
             });
         }]];
     }
+    NSString *dismissKey = [NSString stringWithFormat:@"%@\n%@", title, message];
     [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
                                               style:UIAlertActionStyleCancel
-                                            handler:nil]];
+                                            handler:^(__unused UIAlertAction *action) {
+        amproj_activeImportErrorAlert = nil;
+        amproj_lastImportErrorKey = dismissKey;
+        amproj_lastImportErrorDismissedAt = CFAbsoluteTimeGetCurrent();
+        amproj_latestImportErrorMessage = nil;
+        amproj_latestImportErrorTitle = nil;
+        amproj_importErrorGeneration++;
+        amproj_retryImportURL = nil;
+        amproj_retryImportName = nil;
+        amproj_dismissImportStatusBanner();
+        amproj_resumeQueuedImports(@"import_error_dismissed");
+    }]];
+    amproj_activeImportErrorAlert = alert;
+    amproj_lastImportErrorKey = dismissKey;
     [presenter presentViewController:alert animated:YES completion:nil];
 }
 
@@ -6165,6 +6525,18 @@ static void amproj_presentImportErrorOfferingPickerWithTitle(
         @"请返回 QQ 或文件 App 后重新打开项目包。";
     NSString *titleSnapshot = title.length ? [title copy] : @"无法导入文件";
     dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *errorKey = [NSString stringWithFormat:@"%@\n%@", titleSnapshot, snapshot];
+        UIAlertController *activeAlert = amproj_activeImportErrorAlert;
+        if (activeAlert && activeAlert.presentingViewController &&
+            [amproj_lastImportErrorKey isEqualToString:errorKey]) {
+            return;
+        }
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if ([amproj_lastImportErrorKey isEqualToString:errorKey] &&
+            amproj_lastImportErrorDismissedAt > 0 &&
+            (now - amproj_lastImportErrorDismissedAt) < 2.0) {
+            return;
+        }
         amproj_latestImportErrorMessage = snapshot;
         amproj_latestImportErrorTitle = titleSnapshot;
         amproj_latestImportErrorOffersPicker = offerPicker;
@@ -6269,6 +6641,8 @@ static void amproj_prepareCopiedXML(NSURL *XMLURL, NSURL *directoryURL,
                 AMProjImportTransaction *failed =
                     amproj_importTransactionForID(transactionID);
                 NSString *fingerprint = [failed.fingerprint copy];
+                NSURL *incomingCleanupURL = failed.incomingCleanupURL;
+                NSURL *incomingURL = failed.incomingURL;
                 NSString *message = @"加密 XML 无法导入";
 
                 // Keep this branch before ZIP creation, queueing, or any
@@ -6284,6 +6658,9 @@ static void amproj_prepareCopiedXML(NSURL *XMLURL, NSURL *directoryURL,
                 });
                 amproj_releaseImportTransaction(transactionID, NO);
                 [NSFileManager.defaultManager removeItemAtURL:directorySnapshot error:nil];
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, YES,
+                    @"xml_encrypted_rejected");
                 amproj_writeImportBreadcrumb(transactionID, fingerprint, @"failed",
                                              sourceSnapshot, nil, nil, message);
                 if (!silentErrors) {
@@ -6297,8 +6674,13 @@ static void amproj_prepareCopiedXML(NSURL *XMLURL, NSURL *directoryURL,
                 AMProjImportTransaction *failed =
                     amproj_importTransactionForID(transactionID);
                 NSString *fingerprint = [failed.fingerprint copy];
+                NSURL *incomingCleanupURL = failed.incomingCleanupURL;
+                NSURL *incomingURL = failed.incomingURL;
                 amproj_releaseImportTransaction(transactionID, NO);
                 [NSFileManager.defaultManager removeItemAtURL:directorySnapshot error:nil];
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, YES,
+                    @"xml_invalid_rejected");
                 NSString *message = @"XML 文件不是有效的 Alight Motion <scene> 项目";
                 amproj_writeImportBreadcrumb(transactionID, fingerprint, @"failed",
                                              sourceSnapshot, nil, nil, message);
@@ -6343,10 +6725,15 @@ static void amproj_prepareCopiedXML(NSURL *XMLURL, NSURL *directoryURL,
                 amproj_retryImportURL = failed.archiveURL ?: URLSnapshot;
                 amproj_retryImportName = [nameSnapshot copy];
                 NSString *fingerprint = [failed.fingerprint copy];
+                NSURL *incomingCleanupURL = failed.incomingCleanupURL;
+                NSURL *incomingURL = failed.incomingURL;
                 NSString *message = zipError.localizedDescription.length
                     ? zipError.localizedDescription
                     : @"无法创建本地 XML 模板导入包";
                 amproj_releaseImportTransaction(transactionID, NO);
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, NO,
+                    @"xml_package_create_failed");
                 amproj_writeImportBreadcrumb(transactionID, fingerprint, @"failed",
                                              sourceSnapshot, nil, nil, message);
                 if (!silentErrors) {
@@ -6442,8 +6829,15 @@ static void amproj_prepareCopiedArchive(NSURL *archiveURL, NSURL *directoryURL,
                 @"error": validationError.localizedDescription ?: @""
             });
             if (!valid) {
+                AMProjImportTransaction *failed =
+                    amproj_importTransactionForID(transactionID);
+                NSURL *incomingCleanupURL = failed.incomingCleanupURL;
+                NSURL *incomingURL = failed.incomingURL;
                 amproj_releaseImportTransaction(transactionID, NO);
                 [NSFileManager.defaultManager removeItemAtURL:directorySnapshot error:nil];
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, YES,
+                    @"archive_invalid_rejected");
                 if (!silentErrors) {
                     NSError *reported = validationError ?: amproj_importFileError(
                         AMProjImportFileErrorInvalidZIP,
@@ -6590,8 +6984,15 @@ static void amproj_prepareCopiedArchive(NSURL *archiveURL, NSURL *directoryURL,
                 @"error": preparationError.localizedDescription ?: @""
             });
             if (!prepared) {
+                AMProjImportTransaction *failed =
+                    amproj_importTransactionForID(transactionID);
+                NSURL *incomingCleanupURL = failed.incomingCleanupURL;
+                NSURL *incomingURL = failed.incomingURL;
                 amproj_releaseImportTransaction(transactionID, NO);
                 [NSFileManager.defaultManager removeItemAtURL:directorySnapshot error:nil];
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, YES,
+                    @"archive_prepare_failed");
                 if (!silentErrors) {
                     NSString *detail = preparationError.localizedDescription.length
                         ? preparationError.localizedDescription
@@ -6624,7 +7025,12 @@ static void amproj_prepareCopiedArchive(NSURL *archiveURL, NSURL *directoryURL,
                 amproj_retryImportURL = failedTransaction.archiveURL ?: archiveSnapshot;
                 amproj_retryImportName = [nameSnapshot copy];
                 NSString *fingerprint = [failedTransaction.fingerprint copy];
+                NSURL *incomingCleanupURL = failedTransaction.incomingCleanupURL;
+                NSURL *incomingURL = failedTransaction.incomingURL;
                 amproj_releaseImportTransaction(transactionID, NO);
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, NO,
+                    @"archive_missing_resources");
                 amproj_writeImportBreadcrumb(transactionID, fingerprint, @"failed",
                                              sourceSnapshot, nil, nil, missingMessage);
                 if (!silentErrors) {
@@ -6653,7 +7059,12 @@ static void amproj_prepareCopiedArchive(NSURL *archiveURL, NSURL *directoryURL,
                 amproj_retryImportURL = failedTransaction.archiveURL ?: archiveSnapshot;
                 amproj_retryImportName = [nameSnapshot copy];
                 NSString *fingerprint = [failedTransaction.fingerprint copy];
+                NSURL *incomingCleanupURL = failedTransaction.incomingCleanupURL;
+                NSURL *incomingURL = failedTransaction.incomingURL;
                 amproj_releaseImportTransaction(transactionID, NO);
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, NO,
+                    @"archive_missing_media_signatures");
                 amproj_writeImportBreadcrumb(transactionID, fingerprint, @"failed",
                                              sourceSnapshot, nil, nil,
                                              missingMediaMessage);
@@ -6684,7 +7095,12 @@ static void amproj_prepareCopiedArchive(NSURL *archiveURL, NSURL *directoryURL,
                 amproj_retryImportName = [nameSnapshot copy];
                 NSString *reason = exception.reason ?: @"Project package preparation raised an exception";
                 NSString *fingerprint = [failedTransaction.fingerprint copy];
+                NSURL *incomingCleanupURL = failedTransaction.incomingCleanupURL;
+                NSURL *incomingURL = failedTransaction.incomingURL;
                 amproj_releaseImportTransaction(transactionID, NO);
+                amproj_finishFailedValidationCleanup(
+                    incomingCleanupURL, incomingURL, transactionID, NO,
+                    @"archive_prepare_exception");
                 amproj_writeImportBreadcrumb(transactionID, fingerprint, @"failed",
                                              sourceSnapshot, nil, nil, reason);
                 amproj_debugEvent(@"import.prepare_exception", @{
@@ -14145,6 +14561,22 @@ static void amproj_retryDeferredLaunchImportCandidates(void) {
                 if (amproj_URLIsInDocumentsInbox(URL)) {
                     options[@"AMProjInboxWorker"] = @YES;
                 }
+                NSURL *originalCandidateURL = [candidate[@"original_url"] isKindOfClass:NSURL.class]
+                    ? candidate[@"original_url"] : nil;
+                if (amproj_shouldSkipFailedAutomaticImport(URL, NSUserDefaults.standardUserDefaults) ||
+                    (originalCandidateURL &&
+                     amproj_shouldSkipFailedAutomaticImport(originalCandidateURL, NSUserDefaults.standardUserDefaults))) {
+                    if ([candidate[@"launch_staged"] boolValue]) {
+                        NSURL *stagedDir = URL.URLByDeletingLastPathComponent;
+                        if ([stagedDir.lastPathComponent hasPrefix:@"Launch-"]) {
+                            [NSFileManager.defaultManager removeItemAtURL:stagedDir error:nil];
+                        }
+                    }
+                    amproj_debugEvent(@"import.launch_candidate_failure_skipped", @{
+                        @"filename": URL.lastPathComponent ?: @""
+                    });
+                    continue;
+                }
                 BOOL prepared = NO;
                 AMProjIncomingURLResult result =
                     amproj_handleIncomingProjectURLSafely(
@@ -14248,19 +14680,36 @@ static void amproj_removeFailedDeferredLaunchCandidateForURL(NSURL *URL,
     NSString *key = amproj_normalizedFilePath(URL) ?: URL.absoluteString ?: @"";
     if (!key.length) return;
     BOOL removed = NO;
+    NSMutableArray<NSURL *> *stagedCleanupDirs = [NSMutableArray array];
     @synchronized (amproj_importDedupeLock()) {
         for (NSInteger index =
                  (NSInteger)amproj_deferredLaunchImportCandidates.count - 1;
              index >= 0; index--) {
             NSDictionary *candidate =
                 amproj_deferredLaunchImportCandidates[(NSUInteger)index];
-            if ([candidate[@"key"] isEqualToString:key] &&
-                [candidate[@"launch_staging_failed"] boolValue]) {
+            NSString *candidateKey = [candidate[@"key"] isKindOfClass:NSString.class]
+                ? candidate[@"key"] : nil;
+            NSURL *candidateURL = [candidate[@"url"] isKindOfClass:NSURL.class]
+                ? candidate[@"url"] : nil;
+            NSString *candidatePath = candidateURL ? amproj_normalizedFilePath(candidateURL) : nil;
+            if (([candidateKey isEqualToString:key] ||
+                 (candidatePath.length && [candidatePath isEqualToString:key])) &&
+                ([candidate[@"launch_staging_failed"] boolValue] ||
+                 [candidate[@"launch_staged"] boolValue])) {
+                if ([candidate[@"launch_staged"] boolValue] && candidateURL) {
+                    NSURL *parentDir = candidateURL.URLByDeletingLastPathComponent;
+                    if ([parentDir.lastPathComponent hasPrefix:@"Launch-"]) {
+                        [stagedCleanupDirs addObject:parentDir];
+                    }
+                }
                 [amproj_deferredLaunchImportCandidates
                     removeObjectAtIndex:(NSUInteger)index];
                 removed = YES;
             }
         }
+    }
+    for (NSURL *dir in stagedCleanupDirs) {
+        [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
     }
     if (removed) {
         amproj_debugEvent(@"import.launch_failed_candidate_consumed", @{
