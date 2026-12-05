@@ -2922,6 +2922,11 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
     if (!AMDeviceAuthorizationIsAuthorized()) {
         return;
     }
+    // 编辑器大工程活跃期推迟每 60 秒一次的后台定时同步，避免与实时播放/拖动抢占主线程与 I/O；
+    // 启动首刷、登录同步、回前台复权和手动刷新不受影响。
+    if ([reason isEqualToString:@"foreground_timer"] && AMEditorPerformanceIsEditorActive()) {
+        return;
+    }
     // 每轮同步（含回前台）都补一次下载提示：启动早期没有窗口时提示建不
     // 出来，回前台必须能接着显示。
     if (self.pluginDownloadNoticeBusy && !self.pluginDownloadOverlay) {

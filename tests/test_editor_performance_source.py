@@ -62,8 +62,27 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "drawsAsynchronously = YES",
             "preComp.renderScale = 1.0f;",
             "AMTimelineCacheBarView",
+            "AMEditorPerfHasActiveUserGesture",
+            "AMEditorPerfDrainPendingScrubIfIdle",
+            "AMEditorPerfEncodeAndStorePixelBufferWithQuality",
+            "AMEditorPerfRequestScale",
+            "AMEditorPerfLookupFrameFiltered",
+            "AMEditorPerfHasExactHighQualityFrame",
+            "AMEditorPerfTraceEvent",
+            "AMProjExport.perftrace.log",
+            "AVPlayerItemFailedToPlayToEndTimeNotification",
+            "kAMPlayScaleMid",
+            "kAMPlayScaleLow",
         ):
             self.assertIn(token, PERF_SRC)
+
+    def test_v10_zero_pixelbuffer_pool_retention_and_cloud_yield(self):
+        # 严禁跨线程 Retain AVVideoCompositionRenderContext 的 CVPixelBuffer
+        self.assertNotIn("CVPixelBufferRetain(", PERF_SRC)
+        self.assertIn("gStatPoolFastCopy", PERF_SRC)
+        self.assertIn("gConsecutivePreviewFrameErrors", PERF_SRC)
+        self.assertIn("QOS_CLASS_UTILITY", PERF_SRC)
+        self.assertIn('isEqualToString:@"foreground_timer"', CLOUD_SRC)
 
     def test_home_ui_and_welcome_scan_yield_in_editor(self):
         self.assertIn("AMHomeUIWindowHasActiveEditor", HOME_SRC)

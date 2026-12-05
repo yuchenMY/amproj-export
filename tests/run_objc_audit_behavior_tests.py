@@ -522,6 +522,7 @@ AVF_SHIM = r'''
 
 extern NSNotificationName const AVPlayerItemPlaybackStalledNotification;
 extern NSNotificationName const AVPlayerItemDidPlayToEndTimeNotification;
+extern NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification;
 
 @protocol AVVideoCompositionInstruction <NSObject>
 @property (nonatomic, readonly) CMTimeRange timeRange;
@@ -608,6 +609,7 @@ AVF_IMPL = r'''
 
 NSNotificationName const AVPlayerItemPlaybackStalledNotification = @"AVPlayerItemPlaybackStalledNotification";
 NSNotificationName const AVPlayerItemDidPlayToEndTimeNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
+NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
 
 @implementation AVAsset
 - (CMTime)duration { return CMTimeMake(600, 30); }
@@ -779,15 +781,19 @@ static int gBaseDidDisappearCalls = 0;
 @public
     _Atomic int _atomicCancelCalls;
     _Atomic int _atomicFinishFrameCalls;
+    _Atomic int _atomicFinishErrorCalls;
 }
 @property (nonatomic, readonly) int cancelCalls;
 @property (nonatomic, readonly) int finishFrameCalls;
+@property (nonatomic, readonly) int finishErrorCalls;
 @end
 @implementation AuditTrackableRequest
 - (int)cancelCalls { return atomic_load(&_atomicCancelCalls); }
 - (int)finishFrameCalls { return atomic_load(&_atomicFinishFrameCalls); }
+- (int)finishErrorCalls { return atomic_load(&_atomicFinishErrorCalls); }
 - (void)finishCancelledRequest { atomic_fetch_add(&_atomicCancelCalls, 1); [super finishCancelledRequest]; }
 - (void)finishWithComposedVideoFrame:(CVPixelBufferRef)f { atomic_fetch_add(&_atomicFinishFrameCalls, 1); [super finishWithComposedVideoFrame:f]; }
+- (void)finishWithError:(NSError *)e { atomic_fetch_add(&_atomicFinishErrorCalls, 1); [super finishWithError:e]; }
 @end
 
 @interface _TtC12AlightMotion12AMCompositor : NSObject {
@@ -1309,7 +1315,13 @@ static void test_audit_06_external_pause_and_bounded_stall_retries(void) {
     os_unfair_lock_lock(&gLiveStateLock);
     gLivePlayer = player;
     gLivePlayerItem = item;
+    gOrigVideoComp = nil;
+    gOrigInstruction = nil;
+    gDraftVideoComp = nil;
+    gDraftModeActive = NO;
+    gActiveScaledFactor = 1.0f;
     gUserWantsPlaying = NO;
+    atomic_store(&gUserWantsPlayingFast, false);
     gConsecutiveAutoResumes = 0;
     os_unfair_lock_unlock(&gLiveStateLock);
     os_unfair_lock_lock(&gCacheLock);
@@ -1735,6 +1747,408 @@ static void test_audit_07_single_slot_no_lost_wakeup(void) {
     printf("PASS [GEMINI-AUDIT-07]: Single-slot same-lock admission/drain verified (0 lost wakeups across forced & 160x concurrent races)\n");
 }
 
+// [GEMINI-AUDIT-08]: Drag end followed by Play within <150ms MUST clear gInteracting/gTimelineFastScrolling;
+// active real gestures MUST keep interaction flags alive until gesture actually ends.
+static BOOL gAudit08MockGestureActive = NO;
+static BOOL audit08GestureOverride(void) {
+    return gAudit08MockGestureActive;
+}
+
+static void test_audit_08_drag_end_immediate_play_clears_interaction_flags(void) {
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gAppInForeground, true);
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1280, 720);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[instr];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/a8.mp4"] options:nil]];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    os_unfair_lock_lock(&gCacheLock);
+    gCachedDurationSec = 20.0;
+    os_unfair_lock_unlock(&gCacheLock);
+
+    // 8A: Drag ends -> ScheduleDraftRestore (150ms) -> Play pressed 20ms later (no active gesture)
+    gAudit08MockGestureActive = NO;
+    gAuditActiveGestureOverride = audit08GestureOverride;
+    atomic_store(&gInteracting, true);
+    atomic_store(&gTimelineFastScrolling, true);
+    AMEditorPerfScheduleDraftRestore();
+    drainMainRunLoop(0.02);
+
+    [player setRate:1.0f];
+    assert(gUserWantsPlaying == YES);
+    assert(atomic_load(&gInteracting) == false);
+    assert(atomic_load(&gTimelineFastScrolling) == false);
+
+    // Let original 150ms timer expire -> playback unaffected, flags stay false
+    drainMainRunLoop(0.20);
+    assert(gUserWantsPlaying == YES);
+    assert(atomic_load(&gInteracting) == false);
+    assert(atomic_load(&gTimelineFastScrolling) == false);
+
+    // Overlapping live playback frames MUST NOT be parked/cancelled by stale holdForScrub!
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = comp;
+    rc.renderScale = 1.0f;
+    AuditTrackableRequest *r1 = [[AuditTrackableRequest alloc] init];
+    r1.renderContext = rc;
+    r1.videoCompositionInstruction = instr;
+    r1.compositionTime = CMTimeMake(10, 30);
+    AuditTrackableRequest *r2 = [[AuditTrackableRequest alloc] init];
+    r2.renderContext = rc;
+    r2.videoCompositionInstruction = instr;
+    r2.compositionTime = CMTimeMake(11, 30);
+    [compObj startVideoCompositionRequest:r1];
+    [compObj startVideoCompositionRequest:r2];
+    assert(compObj.nativeStartCalls == 2);
+    assert(gPendingScrubRequest == nil);
+    CVPixelBufferRef pb = [rc newPixelBuffer];
+    [r1 finishWithComposedVideoFrame:pb];
+    [r2 finishWithComposedVideoFrame:pb];
+
+    // PlaybackStalled during this playback MUST recover (not blocked by stale gInteracting!)
+    player.playCalls = 0;
+    player.mockRate = 0.0f;
+    player.mockCurrentSec = 4.0;
+    gLastAutoResumeAt = CACurrentMediaTime() - 2.0;
+    AMEditorPerfAttemptAutoResumeOnStall(player, item);
+    drainMainRunLoop(0.12);
+    assert(player.playCalls == 1);
+
+    // 8B: Real gesture still active when Play & 150ms timer fire -> yields until gesture ends, then clears even while playing!
+    gAudit08MockGestureActive = YES;
+    atomic_store(&gInteracting, true);
+    atomic_store(&gTimelineFastScrolling, true);
+    AMEditorPerfScheduleDraftRestore();
+    [player setRate:1.0f];
+    assert(atomic_load(&gInteracting) == true);
+    drainMainRunLoop(0.19);
+    assert(atomic_load(&gInteracting) == true);
+
+    // Gesture ends while still playing -> rescheduled timer MUST clear gInteracting/gTimelineFastScrolling without stopping playback!
+    gAudit08MockGestureActive = NO;
+    drainMainRunLoop(0.22);
+    assert(gUserWantsPlaying == YES);
+    assert(atomic_load(&gInteracting) == false);
+    assert(atomic_load(&gTimelineFastScrolling) == false);
+
+    gAuditActiveGestureOverride = NULL;
+    [player setRate:0.0f];
+    CVPixelBufferRelease(pb);
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [GEMINI-AUDIT-08]: Drag-end immediate play clears gInteracting/fastScroll & active gesture yields cleanly\n");
+}
+
+// [V10-POOL-ZERO-HOLD]: Encode path MUST NEVER retain CVPixelBuffer across threads (eliminates Error 8 pool exhaustion)
+static void test_v10_zero_pixelbuffer_pool_retention(void) {
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gAppInForeground, true);
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = ++gProjectSessionID;
+    atomic_store(&gProjectSessionIDFast, sid);
+    uint64_t gen = ++gCacheGenerationLocked;
+    uint64_t tok = ++gPreRenderCancelTokenLocked;
+    atomic_store(&gCacheGenerationFast, gen);
+    atomic_store(&gPreRenderCancelTokenFast, tok);
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    os_unfair_lock_unlock(&gCacheLock);
+
+    CVPixelBufferRef pb = NULL;
+    CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, 128, 128, kCVPixelFormatType_32BGRA, NULL, &pb);
+    assert(cr == kCVReturnSuccess && pb != NULL);
+
+    // Suspend encode queue to simulate thermal CPU backlog
+    dispatch_suspend(gEncodeQueue);
+    CFIndex rcBefore = CFGetRetainCount(pb);
+    uint64_t fastCopyBefore = atomic_load(&gStatPoolFastCopy);
+
+    AMEditorPerfEncodeAndStorePixelBufferWithQuality(
+        pb, sid, 42, gen, tok, atomic_load(&gAppForegroundEpoch), NO, 35.0f, NO);
+
+    // IMMEDIATELY upon return (while encode queue is STILL suspended!), pb retain count MUST be unchanged!
+    CFIndex rcAfter = CFGetRetainCount(pb);
+    assert(rcAfter == rcBefore);
+    assert(atomic_load(&gStatPoolFastCopy) == fastCopyBefore + 1);
+
+    // Release pb immediately as AVFoundation pool would, THEN resume encode queue -> cached frame still commits!
+    CVPixelBufferRelease(pb);
+    pb = NULL;
+    dispatch_resume(gEncodeQueue);
+    dispatch_sync(gEncodeQueue, ^{});
+
+    AMCachedPreviewFrame *cached = AMEditorPerfLookupFrame(sid, 42, 0);
+    assert(cached != nil);
+    assert(cached.width == 128 && cached.height == 128);
+    assert(!cached.isDraftQuality);
+
+    CVPixelBufferRef dst = NULL;
+    cr = CVPixelBufferCreate(kCFAllocatorDefault, 128, 128, kCVPixelFormatType_32BGRA, NULL, &dst);
+    assert(cr == kCVReturnSuccess && dst != NULL);
+    BOOL decoded = AMEditorPerfDecodeFrameIntoPixelBuffer(cached, dst);
+    assert(decoded);
+    CVPixelBufferRelease(dst);
+    printf("PASS [V10-POOL-ZERO-HOLD]: Zero cross-thread CVPixelBuffer retention verified under suspended encode queue\n");
+}
+
+// [V10-ERR-RECOVERY]: Preview finishWithError recovers (cache fallback / cancel) capped at <5; Export 100% passthrough!
+static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) {
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithError:),
+                         (IMP)hooked_AVRequest_finishError, (IMP *)&orig_AVRequest_finishError);
+
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gConsecutivePreviewFrameErrors, 0);
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1280, 720);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[instr];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/err.mp4"] options:nil]];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = gProjectSessionID;
+    uint64_t gen = gCacheGenerationLocked;
+    uint64_t tok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg = atomic_load(&gAppForegroundEpoch);
+
+    // Seed frame 50 into cache
+    BOOL seeded = AMEditorPerfTryCommitFrameEntry(makeDummyFrame(50, gen), sid, gen, tok, fg, NO, kAMCacheMaxBytesNormal);
+    assert(seeded);
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = comp;
+    rc.renderScale = 1.0f;
+    NSError *err8 = [NSError errorWithDomain:@"AMCompositor" code:8 userInfo:nil];
+
+    // 1) Error #1 on frame 51 -> nearby cached frame 50 available -> finishes with fallback frame, NOT error!
+    AuditTrackableRequest *e1 = [[AuditTrackableRequest alloc] init];
+    e1.renderContext = rc;
+    e1.videoCompositionInstruction = instr;
+    e1.compositionTime = CMTimeMake(51, 30);
+    [compObj startVideoCompositionRequest:e1];
+    uint64_t recBefore = atomic_load(&gStatErrorRecovered);
+    [e1 finishWithError:err8];
+    assert(e1.finishFrameCalls == 1);
+    assert(e1.finishErrorCalls == 0);
+    assert(e1.cancelCalls == 0);
+    assert(atomic_load(&gStatErrorRecovered) == recBefore + 1);
+
+    // 2) Errors #2, #3, #4 on distant frames (80, 81, 82, no nearby cache) -> finishCancelledRequest, NOT error!
+    for (int k = 0; k < 3; k++) {
+        AuditTrackableRequest *ek = [[AuditTrackableRequest alloc] init];
+        ek.renderContext = rc;
+        ek.videoCompositionInstruction = instr;
+        ek.compositionTime = CMTimeMake(80 + k, 30);
+        [compObj startVideoCompositionRequest:ek];
+        [ek finishWithError:err8];
+        assert(ek.cancelCalls == 1);
+        assert(ek.finishErrorCalls == 0);
+    }
+
+    // 3) Error #5 (consecutive == 5) -> MUST pass through to orig finishWithError!
+    AuditTrackableRequest *e5 = [[AuditTrackableRequest alloc] init];
+    e5.renderContext = rc;
+    e5.videoCompositionInstruction = instr;
+    e5.compositionTime = CMTimeMake(85, 30);
+    [compObj startVideoCompositionRequest:e5];
+    [e5 finishWithError:err8];
+    assert(e5.finishErrorCalls == 1);
+
+    // 4) Normal completed frame resets consecutive counter -> next single error recovers again
+    AuditTrackableRequest *okReq = [[AuditTrackableRequest alloc] init];
+    okReq.renderContext = rc;
+    okReq.videoCompositionInstruction = instr;
+    okReq.compositionTime = CMTimeMake(90, 30);
+    [compObj startVideoCompositionRequest:okReq];
+    CVPixelBufferRef pb = [rc newPixelBuffer];
+    [okReq finishWithComposedVideoFrame:pb];
+    assert(atomic_load(&gConsecutivePreviewFrameErrors) == 0);
+
+    AuditTrackableRequest *afterOkErr = [[AuditTrackableRequest alloc] init];
+    afterOkErr.renderContext = rc;
+    afterOkErr.videoCompositionInstruction = instr;
+    afterOkErr.compositionTime = CMTimeMake(120, 30);
+    [compObj startVideoCompositionRequest:afterOkErr];
+    [afterOkErr finishWithError:err8];
+    assert(afterOkErr.cancelCalls == 1);
+    assert(afterOkErr.finishErrorCalls == 0);
+
+    // 5) Export isolation: highQualityRendering=YES, gExportActive=true, and renderMode=1 ALL pass through on 1st error!
+    atomic_store(&gConsecutivePreviewFrameErrors, 0);
+    AVVideoCompositionRenderContext *rcHQ = [[AVVideoCompositionRenderContext alloc] init];
+    rcHQ.videoComposition = comp;
+    rcHQ.highQualityRendering = YES;
+    AuditTrackableRequest *exp1 = [[AuditTrackableRequest alloc] init];
+    exp1.renderContext = rcHQ;
+    exp1.videoCompositionInstruction = instr;
+    exp1.compositionTime = CMTimeMake(10, 30);
+    [compObj startVideoCompositionRequest:exp1];
+    [exp1 finishWithError:err8];
+    assert(exp1.finishErrorCalls == 1 && exp1.cancelCalls == 0 && exp1.finishFrameCalls == 0);
+
+    atomic_store(&gExportActive, true);
+    AuditTrackableRequest *exp2 = [[AuditTrackableRequest alloc] init];
+    exp2.renderContext = rc;
+    exp2.videoCompositionInstruction = instr;
+    exp2.compositionTime = CMTimeMake(10, 30);
+    [compObj startVideoCompositionRequest:exp2];
+    [exp2 finishWithError:err8];
+    assert(exp2.finishErrorCalls == 1 && exp2.cancelCalls == 0 && exp2.finishFrameCalls == 0);
+    atomic_store(&gExportActive, false);
+
+    _TtC12AlightMotion17AMCompInstruction *exportInstr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    exportInstr->renderMode = 1;
+    AuditTrackableRequest *exp3 = [[AuditTrackableRequest alloc] init];
+    exp3.renderContext = rc;
+    exp3.videoCompositionInstruction = exportInstr;
+    exp3.compositionTime = CMTimeMake(10, 30);
+    [compObj startVideoCompositionRequest:exp3];
+    [exp3 finishWithError:err8];
+    assert(exp3.finishErrorCalls == 1 && exp3.cancelCalls == 0 && exp3.finishFrameCalls == 0);
+
+    CVPixelBufferRelease(pb);
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V10-ERR-RECOVERY]: Preview single-frame error recovery capped (<5) & Export 100%% passthrough verified\n");
+}
+
+// [V10-PLAY-ADAPT]: Adaptive playback scale uses zero-in-flight fence, enforces draft<HQ cache rules, restores 1.0 on pause & invalidates on edit
+static void test_v10_adaptive_playback_scale_and_quality_upgrade(void) {
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gInteracting, false);
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1920, 1080);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[instr];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/adapt.mp4"] options:nil]];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    // Simulate heavy 1920x1080 project averaging 55ms/frame
+    atomic_store(&gStatMetalRenderCount, 6);
+    atomic_store(&gStatMetalRenderTotalUS, 330000);
+
+    // Hold 1 in-flight render when user hits Play -> fence MUST defer scale write until in-flight drains to 0!
+    os_unfair_lock_lock(&gLiveStateLock);
+    gInFlightOrigInstrRenders = 1;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    [player setRate:1.0f];
+    assert(gUserWantsPlaying == YES);
+    assert(fabsf(instr->renderScale - 1.0f) < 0.0001f);
+    assert(!gDraftModeActive);
+
+    // In-flight drains to 0 -> fence applies adaptive playback scale kAMPlayScaleLow (0.50f)
+    os_unfair_lock_lock(&gLiveStateLock);
+    gInFlightOrigInstrRenders = 0;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    AMEditorPerfProcessPendingScaleTransitionsOnMain();
+    assert(gDraftModeActive == YES);
+    assert(fabsf(instr->renderScale - kAMPlayScaleLow) < 0.001f);
+    assert(fabsf(gActiveScaledFactor - kAMPlayScaleLow) < 0.001f);
+
+    // Quality hierarchy: draft frame commits, paused HQ-only lookup skips it, HQ frame upgrades it, draft cannot overwrite HQ!
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = gProjectSessionID;
+    uint64_t gen = gCacheGenerationLocked;
+    uint64_t tok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg = atomic_load(&gAppForegroundEpoch);
+
+    AMCachedPreviewFrame *draftF = makeDummyFrame(60, gen);
+    draftF.isDraftQuality = YES;
+    BOOL draftOK = AMEditorPerfTryCommitFrameEntry(draftF, sid, gen, tok, fg, NO, kAMCacheMaxBytesNormal);
+    assert(draftOK);
+    assert(AMEditorPerfLookupFrameFiltered(sid, 60, 0, YES) != nil);
+    assert(AMEditorPerfLookupFrameFiltered(sid, 60, 0, NO) == nil);
+
+    AMCachedPreviewFrame *hqF = makeDummyFrame(60, gen);
+    hqF.isDraftQuality = NO;
+    BOOL hqUpgradeOK = AMEditorPerfTryCommitFrameEntry(hqF, sid, gen, tok, fg, YES, kAMCacheMaxBytesNormal);
+    assert(hqUpgradeOK);
+    AMCachedPreviewFrame *afterUpgrade = AMEditorPerfLookupFrameFiltered(sid, 60, 0, NO);
+    assert(afterUpgrade != nil && !afterUpgrade.isDraftQuality);
+
+    AMCachedPreviewFrame *draftOverwrite = makeDummyFrame(60, gen);
+    draftOverwrite.isDraftQuality = YES;
+    BOOL draftOverwriteBlocked = !AMEditorPerfTryCommitFrameEntry(draftOverwrite, sid, gen, tok, fg, NO, kAMCacheMaxBytesNormal);
+    assert(draftOverwriteBlocked);
+
+    // Pause immediately restores exact 1.0f full resolution!
+    [player setRate:0.0f];
+    assert(!gDraftModeActive);
+    assert(fabsf(instr->renderScale - 1.0f) < 0.0001f);
+    assert(item.mockComp == comp);
+
+    // Parameter edit covering 2.0s (frame 60) immediately invalidates cached frame (no stale revert!)
+    AMEditorPerfInvalidateTimeRange(1.5, 2.5);
+    assert(AMEditorPerfLookupFrame(sid, 60, 0) == nil);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V10-PLAY-ADAPT]: Adaptive playback scale fence, draft<HQ cache upgrade, pause 1.0 restore & edit invalidation verified\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -1748,7 +2162,11 @@ int main(void) {
         test_audit_06_external_pause_and_bounded_stall_retries(); fflush(stdout);
         test_audit_01c_cross_project_ownership_isolation(); fflush(stdout);
         test_audit_07_single_slot_no_lost_wakeup(); fflush(stdout);
-        printf("ALL 7 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_audit_08_drag_end_immediate_play_clears_interaction_flags(); fflush(stdout);
+        test_v10_zero_pixelbuffer_pool_retention(); fflush(stdout);
+        test_v10_preview_finish_error_recovery_and_export_passthrough(); fflush(stdout);
+        test_v10_adaptive_playback_scale_and_quality_upgrade(); fflush(stdout);
+        printf("ALL 11 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }
