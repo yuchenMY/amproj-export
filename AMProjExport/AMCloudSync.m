@@ -444,11 +444,15 @@ static void AMCloudRestorePluginAuthorization(void) {
     AMCloudPluginsSetAuthorizationGeneration(generation);
     if (!AMEditorPerformanceIsEditorActive() || !AMCloudPluginsCurrentState()) {
         AMCloudPluginsRestoreInstalledReleaseForAuthorization(key, generation);
+    } else {
+        // 保留不重读磁盘 state/目录的性能优化，但异步恢复被后台清理过的原路径 serving 文件，
+        // 避免「后台 wipe -> TTL 过期回前台被拒 -> 静默续权热恢复」后原生缓存的图标 URL 失效。
+        AMCloudPluginsRestoreServingCacheIfNeededForAuthorization(generation, YES);
     }
 }
 
 // 心跳执法：启动/回前台/定时调用。过期先锁再静默续期，成功自动恢复；
-// 编辑器活跃且插件已在内存激活时，跳过主线程同步磁盘恢复，但仍保留过期断权与静默撤权核验。
+// 编辑器活跃且插件已在内存激活时，跳过主线程同步磁盘恢复，但仍保留过期断权、原路径 serving 恢复与静默撤权核验。
 static void AMCloudEnforceAuthzHeartbeat(BOOL allowRemoteRefresh) {
     NSString *token = nil;
     uint64_t generation = 0;
@@ -461,6 +465,8 @@ static void AMCloudEnforceAuthzHeartbeat(BOOL allowRemoteRefresh) {
         AMCloudPluginsSetAuthorizationExpiry(beat + AMCloudAuthzHeartbeatTTL);
         if (!AMEditorPerformanceIsEditorActive() || !AMCloudPluginsCurrentState()) {
             AMCloudPluginsRestoreInstalledReleaseForAuthorization(key, generation);
+        } else {
+            AMCloudPluginsRestoreServingCacheIfNeededForAuthorization(generation, YES);
         }
         if (allowRemoteRefresh) AMCloudQuietReauthAttempt();
         return;

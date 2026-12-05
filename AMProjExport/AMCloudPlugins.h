@@ -17,6 +17,13 @@ FOUNDATION_EXPORT void AMCloudPluginsSetAuthorizationGeneration(uint64_t generat
 FOUNDATION_EXPORT void AMCloudPluginsSetAuthorizationExpiry(CFAbsoluteTime expiry);
 
 /**
+ 热续权成功后按已交付注册表单独恢复原路径 serving 临时文件（不重载整个插件目录）。
+ 严格校验仍在预期认证代次、授权有效且未退后台；若期间失权或退后台则中止并清理明文。
+ */
+FOUNDATION_EXPORT void AMCloudPluginsRestoreServingCacheIfNeededForAuthorization(
+    uint64_t expectedGeneration, BOOL async);
+
+/**
  Restores the installed release only when its persisted authorization key
  matches the current Keychain token fingerprint and authorization generation.
  */

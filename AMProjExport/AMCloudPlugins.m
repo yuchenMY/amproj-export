@@ -19,6 +19,7 @@ CCCryptorGCMOneshotDecrypt(uint32_t alg, const void *key, size_t keyLength,
     const void *tag, size_t tagLength);
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <stdatomic.h>
 
 // r90 内容静态加密：解密感知读取（定义在 root URL 助手之后）。
 static NSData *AMCloudPluginsReadContentData(NSURL *URL);
@@ -141,6 +142,19 @@ static uint64_t AMCloudActiveAuthorizationGeneration = 0;
 static CFAbsoluteTime AMCloudAuthorizationExpiry = 0;
 static void *AMCloudPluginsMutationQueueKey = &AMCloudPluginsMutationQueueKey;
 static BOOL AMCloudServingCacheWiped = NO;
+static _Atomic BOOL AMCloudServingInBackground = false;
+static _Atomic uint64_t AMCloudServingBgEpoch = 0;
+
+static dispatch_queue_t AMCloudPluginsServingRestoreQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        queue = dispatch_queue_create("com.ayakameow.amproj.serving-restore", attr);
+    });
+    return queue;
+}
 
 // Bundle resource lookups are on the native effect-discovery path and can be
 // repeated dozens of times while the browser is scrolling.  The catalog is
@@ -1171,6 +1185,52 @@ static void AMCloudPluginsRestoreServingCacheIfNeeded(void) {
     }
 }
 
+static uint64_t AMCloudPluginsAuthorizationGeneration(void);
+
+void AMCloudPluginsRestoreServingCacheIfNeededForAuthorization(uint64_t expectedGeneration,
+                                                               BOOL async) {
+    if (expectedGeneration == 0) return;
+    if (atomic_load(&AMCloudServingInBackground)) return;
+    if (!AMCloudPluginsIsAuthorizedForServing()) return;
+    if (AMCloudPluginsAuthorizationGeneration() != expectedGeneration) return;
+    uint64_t startBgEpoch = atomic_load(&AMCloudServingBgEpoch);
+
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (atomic_load(&AMCloudServingInBackground) ||
+                atomic_load(&AMCloudServingBgEpoch) != startBgEpoch) {
+                return;
+            }
+            if (!AMCloudPluginsIsAuthorizedForServing() ||
+                AMCloudPluginsAuthorizationGeneration() != expectedGeneration) {
+                return;
+            }
+            @synchronized (AMCloudPluginsServeLock()) {
+                if (atomic_load(&AMCloudServingInBackground) ||
+                    atomic_load(&AMCloudServingBgEpoch) != startBgEpoch ||
+                    !AMCloudPluginsIsAuthorizedForServing() ||
+                    AMCloudPluginsAuthorizationGeneration() != expectedGeneration) {
+                    return;
+                }
+                AMCloudPluginsRestoreServingCacheIfNeeded();
+                // 同锁复核前台纪元与授权代次：若恢复期间退后台或再次失权，立即销毁明文绝不留底。
+                if (atomic_load(&AMCloudServingInBackground) ||
+                    atomic_load(&AMCloudServingBgEpoch) != startBgEpoch ||
+                    !AMCloudPluginsIsAuthorizedForServing() ||
+                    AMCloudPluginsAuthorizationGeneration() != expectedGeneration) {
+                    AMCloudPluginsWipeServingCache();
+                }
+            }
+        }
+    };
+
+    if (async) {
+        dispatch_async(AMCloudPluginsServingRestoreQueue(), work);
+    } else {
+        work();
+    }
+}
+
 static void AMCloudPluginsExcludeFromBackup(NSURL *URL) {
     if (!URL) return;
     [URL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -1727,6 +1787,9 @@ void AMCloudPluginsSetAuthorizationGeneration(uint64_t generation) {
             AMCloudPluginsClearRuntimeCaches();
         }
         AMCloudAuthorizationGeneration = generation;
+    }
+    if (generation == 0) {
+        AMCloudPluginsWipeServingCache();
     }
 }
 
@@ -2762,9 +2825,12 @@ void AMCloudPluginsInstallBundleHooks(void) {
         // 解密临时副本的生命周期：退后台/锁屏/终止即整目录清除，静态落盘永远是密文；
         // 回到前台/恢复激活时自动按已交付原路径还原，确保 AM 内存里已缓存的缩略图路径不断链。
         void (^wipe)(NSNotification *) = ^(__unused NSNotification *note) {
+            atomic_store(&AMCloudServingInBackground, true);
+            atomic_fetch_add(&AMCloudServingBgEpoch, 1);
             AMCloudPluginsWipeServingCache();
         };
         void (^restore)(NSNotification *) = ^(__unused NSNotification *note) {
+            atomic_store(&AMCloudServingInBackground, false);
             AMCloudPluginsRestoreServingCacheIfNeeded();
         };
         [NSNotificationCenter.defaultCenter
