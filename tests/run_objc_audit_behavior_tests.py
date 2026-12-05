@@ -744,15 +744,46 @@ static int gBaseDidDisappearCalls = 0;
 @interface AuditMockPlayer : AVPlayer
 @property (nonatomic, assign) int playCalls;
 @property (nonatomic, assign) float mockRate;
+@property (nonatomic, assign) double mockCurrentSec;
 @property (nonatomic, strong, nullable) AVPlayerItem *mockItem;
 @end
 @implementation AuditMockPlayer
+- (instancetype)init {
+    if ((self = [super init])) { _mockCurrentSec = 3.0; }
+    return self;
+}
 - (float)rate { return _mockRate; }
 - (void)setRate:(float)rate { _mockRate = rate; }
 - (void)play { _playCalls++; [self setRate:1.0f]; }
-- (CMTime)currentTime { return CMTimeMake(90, 30); }
+- (CMTime)currentTime { return CMTimeMakeWithSeconds(_mockCurrentSec, 600); }
 - (AVPlayerItem *)currentItem { return _mockItem; }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta { (void)t;(void)tb;(void)ta; }
+@end
+
+@interface AuditTrackableRequest : AVAsynchronousVideoCompositionRequest
+@property (nonatomic, assign) int cancelCalls;
+@property (nonatomic, assign) int finishFrameCalls;
+@end
+@implementation AuditTrackableRequest
+- (void)finishCancelledRequest { _cancelCalls++; [super finishCancelledRequest]; }
+- (void)finishWithComposedVideoFrame:(CVPixelBufferRef)f { _finishFrameCalls++; [super finishWithComposedVideoFrame:f]; }
+@end
+
+@interface _TtC12AlightMotion12AMCompositor : NSObject
+@property (nonatomic, assign) int nativeStartCalls;
+@property (nonatomic, assign) float observedInstrScaleAtNativeStart;
+- (void)startVideoCompositionRequest:(AVAsynchronousVideoCompositionRequest *)request;
+@end
+@implementation _TtC12AlightMotion12AMCompositor
+- (void)startVideoCompositionRequest:(AVAsynchronousVideoCompositionRequest *)request {
+    _nativeStartCalls++;
+    id instr = request.videoCompositionInstruction;
+    if (instr && gInstrRenderScaleOffset > 0) {
+        float sc = 0.0f;
+        memcpy(&sc, ((const uint8_t *)(__bridge const void *)instr) + gInstrRenderScaleOffset, sizeof(float));
+        _observedInstrScaleAtNativeStart = sc;
+    }
+}
 @end
 
 @interface AuditMockPlayerItem : AVPlayerItem
@@ -906,10 +937,129 @@ static void test_audit_01_partial_invalidation_rejects_late_stale_commit(void) {
     assert(newGen > oldGen);
     assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(6, newGen), sid, newGen, newTok, fg, NO, kAMCacheMaxBytesNormal));
     assert(AMEditorPerfLookupFrame(sid, 6, 0) != nil);
-    printf("PASS [GEMINI-AUDIT-01]: Partial invalidation advances generation, preserves clean frames, rejects late stale commits\n");
+
+    // [AUDIT-01 Round 2]: Queued scrub request MUST lock immutable ingress ticket on first arrival,
+    // get cancelled immediately on edit/composition switch, NEVER upgrade to newGen, and stray compositions NEVER enter cache!
+    gClsAMCompositor = [_TtC12AlightMotion12AMCompositor class];
+    AMEditorPerfSafeHook(gClsAMCompositor, @selector(startVideoCompositionRequest:),
+                         (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithComposedVideoFrame:),
+                         (IMP)hooked_AVRequest_finishFrame, (IMP *)&orig_AVRequest_finishFrame);
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishCancelledRequest),
+                         (IMP)hooked_AVRequest_finishCancel, (IMP *)&orig_AVRequest_finishCancel);
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    _TtC12AlightMotion17AMCompInstruction *liveInstr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *liveComp = [AVMutableVideoComposition videoComposition];
+    liveComp.instructions = @[liveInstr];
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    gOrigVideoComp = liveComp;
+    gOrigInstruction = liveInstr;
+    gDraftModeActive = NO;
+    gScaleTransitionBarrierActive = NO;
+    gInFlightOrigInstrRenders = 0;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    atomic_store(&gActiveLiveRenders, 0);
+    atomic_store(&gInteracting, true);
+
+    // Dispatch active request #1 -> enters native render (gActiveLiveRenders == 1)
+    AVVideoCompositionRenderContext *rcLive = [[AVVideoCompositionRenderContext alloc] init];
+    rcLive.videoComposition = liveComp;
+    rcLive.renderScale = 1.0f;
+    AuditTrackableRequest *activeReq = [[AuditTrackableRequest alloc] init];
+    activeReq.renderContext = rcLive;
+    activeReq.videoCompositionInstruction = liveInstr;
+    activeReq.compositionTime = CMTimeMake(7, 30);
+    [compObj startVideoCompositionRequest:activeReq];
+    assert(compObj.nativeStartCalls == 1);
+    assert(atomic_load(&gActiveLiveRenders) == 1);
+
+    // Send scrub request #2 while #1 is active -> parked in gPendingScrubRequest with immutable ingress ticket (newGen)
+    AuditTrackableRequest *queuedReq = [[AuditTrackableRequest alloc] init];
+    queuedReq.renderContext = rcLive;
+    queuedReq.videoCompositionInstruction = liveInstr;
+    queuedReq.compositionTime = CMTimeMake(8, 30);
+    [compObj startVideoCompositionRequest:queuedReq];
+    assert(compObj.nativeStartCalls == 1); // parked, not yet in native
+    assert(gPendingScrubRequest == queuedReq);
+
+    // Also prepare an already-ticketed request carrying current generation BEFORE edit
+    AuditTrackableRequest *replayStaleReq = [[AuditTrackableRequest alloc] init];
+    replayStaleReq.renderContext = rcLive;
+    replayStaleReq.videoCompositionInstruction = liveInstr;
+    replayStaleReq.compositionTime = CMTimeMake(9, 30);
+    AMRequestIngressTicket *staleIngress = [[AMRequestIngressTicket alloc] init];
+    staleIngress.sessionID = sid;
+    staleIngress.generation = newGen;
+    staleIngress.preRenderToken = newTok;
+    staleIngress.foregroundEpoch = fg;
+    objc_setAssociatedObject(replayStaleReq, kAMRequestIngressTicketKey, staleIngress, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    // User edits range [0.1s, 0.5s] -> queuedReq MUST be flushed & cancelled immediately!
+    AMEditorPerfInvalidateTimeRange(0.10, 0.50);
+    assert(gPendingScrubRequest == nil);
+    assert(queuedReq.cancelCalls == 1);
+
+    // Finish old activeReq -> must NOT commit stale frame 7 under post-edit generation!
+    CVPixelBufferRef pb = [rcLive newPixelBuffer];
+    [activeReq finishWithComposedVideoFrame:pb];
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrame(sid, 7, 0) == nil);
+
+    // Replay stale-ticketed request -> MUST be cancelled on re-entry without upgrading generation or calling native!
+    int beforeNative = compObj.nativeStartCalls;
+    [compObj startVideoCompositionRequest:replayStaleReq];
+    assert(replayStaleReq.cancelCalls == 1);
+    assert(compObj.nativeStartCalls == beforeNative);
+    assert(AMEditorPerfLookupFrame(sid, 9, 0) == nil);
+
+    // Stray request from foreign/old composition -> passes through to native but MUST NOT attach tag or enter cache!
+    _TtC12AlightMotion17AMCompInstruction *strayInstr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *strayComp = [AVMutableVideoComposition videoComposition];
+    strayComp.instructions = @[strayInstr];
+    AVVideoCompositionRenderContext *rcStray = [[AVVideoCompositionRenderContext alloc] init];
+    rcStray.videoComposition = strayComp;
+    rcStray.renderScale = 1.0f;
+    AuditTrackableRequest *strayReq = [[AuditTrackableRequest alloc] init];
+    strayReq.renderContext = rcStray;
+    strayReq.videoCompositionInstruction = strayInstr;
+    strayReq.compositionTime = CMTimeMake(11, 30);
+    [compObj startVideoCompositionRequest:strayReq];
+    assert(objc_getAssociatedObject(strayReq, kAMRequestTagAssocKey) == nil);
+    [strayReq finishWithComposedVideoFrame:pb];
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrame(sid, 11, 0) == nil);
+    CVPixelBufferRelease(pb);
+    atomic_store(&gInteracting, false);
+
+    printf("PASS [GEMINI-AUDIT-01]: Partial invalidation + immutable ingress ticket + composition identity verified\n");
 }
 
-// [GEMINI-AUDIT-02]
+// [GEMINI-AUDIT-02] Static C injection helpers for TOCTOU & barrier concurrency verification
+static _TtC12AlightMotion12AMCompositor *gAuditTestComp = nil;
+static AuditTrackableRequest *gAuditTestInjectedReq = nil;
+static AuditTrackableRequest *gAuditTestBarrierReq = nil;
+static int gAuditBeforeHookArmed = 0;
+static int gAuditBarrierHookArmed = 0;
+static int gAuditObservedNativeDuringBarrier = -1;
+
+static void auditInjectBeforeFenceLock(void) {
+    if (gAuditBeforeHookArmed) {
+        gAuditBeforeHookArmed = 0;
+        [gAuditTestComp startVideoCompositionRequest:gAuditTestInjectedReq];
+    }
+}
+
+static void auditInjectDuringBarrier(void) {
+    if (gAuditBarrierHookArmed) {
+        gAuditBarrierHookArmed = 0;
+        int before = gAuditTestComp.nativeStartCalls;
+        [gAuditTestComp startVideoCompositionRequest:gAuditTestBarrierReq];
+        gAuditObservedNativeDuringBarrier = (gAuditTestComp.nativeStartCalls - before);
+    }
+}
+
 static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
     atomic_store(&gEditorActive, true);
     atomic_store(&gExportActive, false);
@@ -982,8 +1132,69 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
     assert(fabsf(instr->renderScale - 1.0f) < 0.0001f);
     assert(fabs(instr->reverseScale - 1.0) < 0.0001);
     assert(item.mockComp == origComp);
+
+    // [AUDIT-02 Round 2 TOCTOU & Barrier Injection]:
+    // 1) Force a new request to arrive right in the window AFTER Phase-1 zero-check and BEFORE Phase-2 lock acquisition!
+    gAuditTestComp = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = origComp;
+    rc.renderScale = 1.0f;
+    gAuditTestInjectedReq = [[AuditTrackableRequest alloc] init];
+    gAuditTestInjectedReq.renderContext = rc;
+    gAuditTestInjectedReq.videoCompositionInstruction = instr;
+    gAuditTestInjectedReq.compositionTime = CMTimeMake(20, 30);
+
+    atomic_store(&gActiveLiveRenders, 0);
+    os_unfair_lock_lock(&gLiveStateLock);
+    gInFlightOrigInstrRenders = 0;
+    gScaleTransitionBarrierActive = NO;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    gAuditBeforeFenceLockHook = auditInjectBeforeFenceLock;
+    gAuditBeforeHookArmed = 1;
+    AMEditorPerfRequestEnterDraftMode();
+    gAuditBeforeFenceLockHook = NULL;
+
+    // Because auditInjectBeforeFenceLock admitted gAuditTestInjectedReq (inFlight == 1),
+    // Phase-2 under the SAME gLiveStateLock MUST block scale mutation!
+    assert(gAuditTestComp.nativeStartCalls == 1);
+    assert(gInFlightOrigInstrRenders == 1);
+    assert(!gDraftModeActive);
+    assert(fabsf(instr->renderScale - 1.0f) < 0.0001f);
+
+    // 2) Now arm gAuditDuringBarrierHook: when gAuditTestInjectedReq finishes (inFlight -> 0),
+    // Phase-2 writes 0.50f & raises gScaleTransitionBarrierActive under the SAME lock, then our hook
+    // injects gAuditTestBarrierReq BEFORE item.videoComposition swap completes -> MUST be held at barrier!
+    gAuditTestBarrierReq = [[AuditTrackableRequest alloc] init];
+    gAuditTestBarrierReq.renderContext = rc;
+    gAuditTestBarrierReq.videoCompositionInstruction = instr;
+    gAuditTestBarrierReq.compositionTime = CMTimeMake(21, 30);
+    gAuditDuringBarrierHook = auditInjectDuringBarrier;
+    gAuditBarrierHookArmed = 1;
+    gAuditObservedNativeDuringBarrier = -1;
+
+    CVPixelBufferRef pb2 = [rc newPixelBuffer];
+    [gAuditTestInjectedReq finishWithComposedVideoFrame:pb2];
+    CVPixelBufferRelease(pb2);
+    drainMainRunLoop(0.08);
+    gAuditDuringBarrierHook = NULL;
+
+    assert(gDraftModeActive);
+    assert(fabsf(instr->renderScale - kAMDraftRenderScaleHi) < 0.001f);
+    assert(gAuditObservedNativeDuringBarrier == 0); // Blocked from entering native during barrier!
+
+    // Clean up any replayed request after barrier release
+    drainMainRunLoop(0.05);
+    os_unfair_lock_lock(&gLiveStateLock);
+    gInFlightOrigInstrRenders = 0;
+    gPendingScrubRequest = nil;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    atomic_store(&gActiveLiveRenders, 0);
+    AMEditorPerfRequestRestoreFullResolution(NO);
+    assert(!gDraftModeActive);
+    assert(fabsf(instr->renderScale - 1.0f) < 0.0001f);
     atomic_store(&gInteracting, false);
-    printf("PASS [GEMINI-AUDIT-02]: In-flight zero fence prevents concurrent mutation of shared AMCompInstruction\n");
+    printf("PASS [GEMINI-AUDIT-02]: Same-lock admission + TOCTOU injection + barrier hold verified\n");
 }
 
 // [GEMINI-AUDIT-04]
@@ -1065,19 +1276,28 @@ static void test_audit_06_external_pause_and_bounded_stall_retries(void) {
     assert(player.playCalls == 0);
     assert(player.rate == 0.0f);
 
-    // 3. Real PlaybackStalled while playing -> capped strictly at 3 auto-resumes even though [player play] calls setRate:1.0!
+    // 3. [AUDIT-06 Round 2]: Playback started long ago (>10s wall-clock), but currentTime is STUCK at 9.15s (no progress)!
+    // Even after 5 stalls spaced seconds apart, 4th and 5th MUST NOT auto-resume!
+    player.mockCurrentSec = 9.15;
     [player setRate:1.0f];
-    gPlayStartMediaTime = CACurrentMediaTime(); // prevent >2s smooth reset during test
     player.playCalls = 0;
     for (int i = 0; i < 5; i++) {
         player.mockRate = 0.0f; // stalled dropped rate without explicit setRate:0
-        gLastAutoResumeAt = CACurrentMediaTime() - 1.0;
-        gPlayStartMediaTime = CACurrentMediaTime();
+        gLastAutoResumeAt = CACurrentMediaTime() - 5.0; // >5s wall-clock elapsed, NO artificial timestamp masking!
         AMEditorPerfAttemptAutoResumeOnStall(player, item);
         drainMainRunLoop(0.12);
     }
     assert(player.playCalls == 3);
     assert(gConsecutiveAutoResumes == 3);
+
+    // 3b. Once currentTime genuinely advances >= 1.0s (9.15s -> 10.60s), healthy progress resets retry budget!
+    player.mockCurrentSec = 10.60;
+    player.mockRate = 0.0f;
+    gLastAutoResumeAt = CACurrentMediaTime() - 5.0;
+    AMEditorPerfAttemptAutoResumeOnStall(player, item);
+    drainMainRunLoop(0.12);
+    assert(player.playCalls == 4);
+    assert(gConsecutiveAutoResumes == 1);
 
     // 4. Stall queued, then user exits editor before 80ms callback -> MUST NOT call play!
     [player setRate:1.0f];
