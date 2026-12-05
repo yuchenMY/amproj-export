@@ -551,7 +551,7 @@ extern NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification;
 + (instancetype)URLAssetWithURL:(NSURL *)URL options:(nullable NSDictionary *)options;
 @end
 
-@interface AVVideoComposition : NSObject <NSMutableCopying>
+@interface AVVideoComposition : NSObject <NSCopying, NSMutableCopying>
 @property (nonatomic, assign) CMTime frameDuration;
 @property (nonatomic, assign) CGSize renderSize;
 @property (nonatomic, assign) float renderScale;
@@ -578,6 +578,7 @@ extern NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification;
 - (void)pause;
 - (CMTime)currentTime;
 - (void)replaceCurrentItemWithPlayerItem:(nullable AVPlayerItem *)item;
+- (void)seekToTime:(CMTime)time completionHandler:(void (^ _Nullable)(BOOL finished))completionHandler;
 - (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)toleranceBefore toleranceAfter:(CMTime)toleranceAfter;
 - (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)toleranceBefore toleranceAfter:(CMTime)toleranceAfter completionHandler:(void (^ _Nullable)(BOOL finished))completionHandler;
 @end
@@ -641,6 +642,16 @@ NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPla
     }
     return self;
 }
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    // Match real iOS AVFoundation: copy allocates a fresh immutable AVVideoComposition without associated objects!
+    AVVideoComposition *c = [[AVVideoComposition alloc] init];
+    c.frameDuration = self.frameDuration;
+    c.renderSize = self.renderSize;
+    c.renderScale = self.renderScale;
+    c.instructions = self.instructions;
+    return c;
+}
 - (id)mutableCopyWithZone:(NSZone *)zone {
     (void)zone;
     AVMutableVideoComposition *c = [[AVMutableVideoComposition alloc] init];
@@ -667,6 +678,7 @@ NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPla
 - (void)pause { self.rate = 0.0f; }
 - (CMTime)currentTime { return CMTimeMake(90, 30); }
 - (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item { self.currentItem = item; }
+- (void)seekToTime:(CMTime)t completionHandler:(void (^)(BOOL))ch { (void)t; if (ch) ch(YES); }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta { (void)t;(void)tb;(void)ta; }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta completionHandler:(void (^)(BOOL))ch { (void)t;(void)tb;(void)ta; if (ch) ch(YES); }
 @end
@@ -772,6 +784,10 @@ static int gBaseDidDisappearCalls = 0;
 
 @interface AuditMockPlayer : AVPlayer
 @property (nonatomic, assign) int playCalls;
+@property (nonatomic, assign) int seekZeroCalls;
+@property (nonatomic, assign) int seekCompCalls;
+@property (nonatomic, assign) double lastSeekSec;
+@property (nonatomic, assign) BOOL resetTimeOnReplace;
 @property (nonatomic, assign) float mockRate;
 @property (nonatomic, assign) double mockCurrentSec;
 @property (nonatomic, strong, nullable) AVPlayerItem *mockItem;
@@ -786,8 +802,25 @@ static int gBaseDidDisappearCalls = 0;
 - (void)play { _playCalls++; [self setRate:1.0f]; }
 - (CMTime)currentTime { return CMTimeMakeWithSeconds(_mockCurrentSec, 600); }
 - (AVPlayerItem *)currentItem { return _mockItem; }
-- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item { _mockItem = item; [super replaceCurrentItemWithPlayerItem:item]; }
-- (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta { (void)t;(void)tb;(void)ta; }
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
+    _mockItem = item;
+    if (_resetTimeOnReplace) { _mockCurrentSec = 0.0; }
+    [super replaceCurrentItemWithPlayerItem:item];
+}
+- (void)seekToTime:(CMTime)t completionHandler:(void (^)(BOOL))ch {
+    _seekCompCalls++;
+    double s = CMTimeGetSeconds(t);
+    _lastSeekSec = s;
+    if (isfinite(s) && s >= 0.0) _mockCurrentSec = s;
+    if (ch) ch(YES);
+}
+- (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta {
+    (void)tb; (void)ta;
+    double s = CMTimeGetSeconds(t);
+    _lastSeekSec = s;
+    if (isfinite(s) && s < 0.05) _seekZeroCalls++;
+    if (isfinite(s) && s >= 0.0) _mockCurrentSec = s;
+}
 @end
 
 @interface AuditTrackableRequest : AVAsynchronousVideoCompositionRequest {
@@ -2229,6 +2262,307 @@ static void test_v10_adaptive_playback_scale_and_quality_upgrade(void) {
     printf("PASS [V10-PLAY-ADAPT]: Adaptive playback scale fence, draft<HQ cache upgrade, pause 1.0 restore & edit invalidation verified\n");
 }
 
+// [V11-PRERENDER-COPY]: AVAssetImageGenerator.videoComposition (@property copy) copies AVVideoComposition and drops
+// associated objects on real iOS. Verify v11 preserves ownership and commits pre-rendered HD frames into gFrameCache,
+// while STILL blocking export (gExportActive) and cross-session stale instructions!
+static void test_v11_prerender_copy_preserves_ownership_and_stores_frames(void) {
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *origComp = [AVMutableVideoComposition videoComposition];
+    origComp.renderSize = CGSizeMake(1080, 1920);
+    origComp.frameDuration = CMTimeMake(1, 30);
+    origComp.instructions = @[instr];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v11_pre.mp4"] options:nil]];
+    item.mockComp = origComp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = gProjectSessionID;
+    uint64_t gen = gCacheGenerationLocked;
+    uint64_t tok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg = atomic_load(&gAppForegroundEpoch);
+
+    // Simulate AVAssetImageGenerator @property(copy) making a brand-new unstamped AVVideoComposition copy!
+    AVMutableVideoComposition *mutPre = [origComp mutableCopy];
+    mutPre.renderScale = 1.0f;
+    AVVideoComposition *immPre = [mutPre copy];
+    assert(immPre != mutPre);
+    assert(AMEditorPerfGetOwnerSession(immPre) == 0);
+    AMEditorPerfClaimOwnerSession(immPre, sid);
+    AVAssetImageGenerator *genObj = [[AVAssetImageGenerator alloc] initWithAsset:item.asset];
+    genObj.videoComposition = immPre;
+    // Even if AVAssetImageGenerator internally makes ANOTHER fresh unstamped copy inside renderContext:
+    AVVideoComposition *rcCopiedComp = [genObj.videoComposition copy];
+    assert(rcCopiedComp != immPre);
+    assert(AMEditorPerfGetOwnerSession(rcCopiedComp) == 0);
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    gPreRenderVideoComp = genObj.videoComposition;
+    gActivePreRenderRunToken = tok;
+    gActivePreRenderRunGen = gen;
+    gActivePreRenderRunFgEpoch = fg;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    compObj.asyncRenderBlock = ^(AVAsynchronousVideoCompositionRequest *r) {
+        CVPixelBufferRef pb = [r.renderContext newPixelBuffer];
+        [r finishWithComposedVideoFrame:pb];
+        if (pb) CVPixelBufferRelease(pb);
+    };
+
+    uint64_t storedBefore = atomic_load(&gStatPreRenderStored);
+    uint64_t rejBefore = atomic_load(&gStatPreRenderRejected);
+
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = rcCopiedComp; // unstamped internal copy from AVAssetImageGenerator!
+    rc.renderScale = 1.0f;
+    rc.highQualityRendering = YES;
+    AuditTrackableRequest *preReq = [[AuditTrackableRequest alloc] init];
+    preReq.renderContext = rc;
+    preReq.videoCompositionInstruction = instr;
+    preReq.compositionTime = CMTimeMake(45, 30);
+
+    atomic_store(&gPreRenderFrameInFlight, true);
+    [compObj startVideoCompositionRequest:preReq];
+    atomic_store(&gPreRenderFrameInFlight, false);
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+
+    // Must be accepted, encoded, stored as HQ (isDraftQuality == NO), and increment gStatPreRenderStored!
+    AMCachedPreviewFrame *stored = AMEditorPerfLookupFrameFiltered(sid, 45, 0, NO);
+    assert(stored != nil && !stored.isDraftQuality);
+    assert(atomic_load(&gStatPreRenderStored) == storedBefore + 1);
+    assert(atomic_load(&gStatPreRenderRejected) == rejBefore);
+    assert(AMEditorPerfGetOwnerSession(rcCopiedComp) == sid);
+
+    // Negative 1: Foreign session composition MUST NOT be hijacked even when gPreRenderFrameInFlight is true!
+    AVVideoComposition *foreignComp = [origComp copy];
+    AMEditorPerfClaimOwnerSession(foreignComp, sid + 99);
+    AVVideoCompositionRenderContext *rcForeign = [[AVVideoCompositionRenderContext alloc] init];
+    rcForeign.videoComposition = foreignComp;
+    rcForeign.renderScale = 1.0f;
+    rcForeign.highQualityRendering = YES;
+    AuditTrackableRequest *foreignReq = [[AuditTrackableRequest alloc] init];
+    foreignReq.renderContext = rcForeign;
+    foreignReq.videoCompositionInstruction = instr;
+    foreignReq.compositionTime = CMTimeMake(46, 30);
+    atomic_store(&gPreRenderFrameInFlight, true);
+    [compObj startVideoCompositionRequest:foreignReq];
+    atomic_store(&gPreRenderFrameInFlight, false);
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfGetOwnerSession(foreignComp) == sid + 99);
+    assert(AMEditorPerfLookupFrame(sid, 46, 0) == nil);
+
+    // Negative 2: Real export (gExportActive == true) MUST pass straight through and never store!
+    atomic_store(&gExportActive, true);
+    AVVideoComposition *exportComp = [origComp copy];
+    AVVideoCompositionRenderContext *rcExp = [[AVVideoCompositionRenderContext alloc] init];
+    rcExp.videoComposition = exportComp;
+    rcExp.renderScale = 1.0f;
+    rcExp.highQualityRendering = YES;
+    AuditTrackableRequest *expReq = [[AuditTrackableRequest alloc] init];
+    expReq.renderContext = rcExp;
+    expReq.videoCompositionInstruction = instr;
+    expReq.compositionTime = CMTimeMake(47, 30);
+    atomic_store(&gPreRenderFrameInFlight, true);
+    [compObj startVideoCompositionRequest:expReq];
+    atomic_store(&gPreRenderFrameInFlight, false);
+    if (gEncodeQueue) dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfGetOwnerSession(exportComp) == 0);
+    assert(AMEditorPerfLookupFrame(sid, 47, 0) == nil);
+    atomic_store(&gExportActive, false);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V11-PRERENDER-COPY]: Copied preComp stores HQ frames into gFrameCache; foreign session & export isolated\n");
+}
+
+// [V11-BG-REBUILD-AND-NO-ZERO-SEEK]: Reproduces exact SceneComp.updateComp background thread sequence
+// (pause -> replaceCurrentItemWithPlayerItem -> seekToTime:savedTime completionHandler:) while playing in draft mode!
+// Verifies: (1) zero stray seekToTime:0.00; (2) seamless auto-resume at savedTime; (3) user pause / external pause /
+// end-of-timeline / bounded cap (>=7 without progress) ALL strictly respected!
+static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:completionHandler:),
+                         (IMP)hooked_AVPlayer_seekComp, (IMP *)&orig_AVPlayer_seekComp);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:),
+                         (IMP)hooked_AVPlayer_seekTol, (IMP *)&orig_AVPlayer_seekTol);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    _TtC12AlightMotion17AMCompInstruction *instr1 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
+    comp1.renderSize = CGSizeMake(1080, 1920);
+    comp1.frameDuration = CMTimeMake(1, 30);
+    comp1.instructions = @[instr1];
+    AuditMockPlayerItem *item1 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v11_bg1.mp4"] options:nil]];
+    item1.mockComp = comp1;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.resetTimeOnReplace = YES;
+    player.mockCurrentSec = 3.91;
+    player.mockItem = item1;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    // Play in adaptive draft mode (sc=0.50) at 3.91s, with 1 in-flight render (exact v10 perftrace line 55!)
+    atomic_store(&gStatMetalRenderCount, 6);
+    atomic_store(&gStatMetalRenderTotalUS, 330000);
+    [player setRate:1.0f];
+    assert(gDraftModeActive == YES);
+    assert(player.rate > 0.9f);
+    os_unfair_lock_lock(&gLiveStateLock);
+    gInFlightOrigInstrRenders = 1;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // 1. Positive: SceneComp.updateComp runs on a background serial queue:
+    //    pause -> replaceCurrentItemWithPlayerItem:item2 (resets currentTime=0.0!) -> seekToTime:3.91 completionHandler:
+    _TtC12AlightMotion17AMCompInstruction *instr2 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp2 = [AVMutableVideoComposition videoComposition];
+    comp2.renderSize = CGSizeMake(1080, 1920);
+    comp2.frameDuration = CMTimeMake(1, 30);
+    comp2.instructions = @[instr2];
+    AuditMockPlayerItem *item2 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v11_bg2.mp4"] options:nil]];
+    item2.mockComp = comp2;
+
+    __block BOOL origSeekCompCalled = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:item2];
+        // Simulate in-flight frame finishing right after replaceCurrentItem while currentTime == 0.00!
+        os_unfair_lock_lock(&gLiveStateLock);
+        gInFlightOrigInstrRenders = 0;
+        os_unfair_lock_unlock(&gLiveStateLock);
+        AMEditorPerfProcessPendingScaleTransitionsOnMain();
+        [player seekToTime:CMTimeMakeWithSeconds(3.91, 600) completionHandler:^(BOOL finished) {
+            (void)finished;
+            origSeekCompCalled = YES;
+        }];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.08);
+
+    assert(origSeekCompCalled == YES);
+    assert(player.seekZeroCalls == 0); // NEVER overwrote 3.91s with seekToTime:0.00!
+    assert(fabs(player.mockCurrentSec - 3.91) < 0.05);
+    assert(player.rate > 0.9f); // Seamlessly auto-resumed playback!
+    assert(gUserWantsPlaying == YES);
+    assert(atomic_load(&gStatBgRebuildResumed) >= 1);
+
+    // 2. Negative A: User taps Pause on MAIN thread during the 15ms seek-completion window -> MUST stay paused!
+    _TtC12AlightMotion17AMCompInstruction *instr3 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp3 = [AVMutableVideoComposition videoComposition];
+    comp3.renderSize = CGSizeMake(1080, 1920);
+    comp3.frameDuration = CMTimeMake(1, 30);
+    comp3.instructions = @[instr3];
+    AuditMockPlayerItem *item3 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v11_bg3.mp4"] options:nil]];
+    item3.mockComp = comp3;
+    player.mockCurrentSec = 5.50;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:item3];
+        [player seekToTime:CMTimeMakeWithSeconds(5.50, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    // User taps Pause on main thread BEFORE 15ms resume fires!
+    [player setRate:0.0f];
+    drainMainRunLoop(0.08);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+
+    // 3. Negative B: Background pause WITHOUT replaceCurrentItem (e.g. external interruption) -> MUST NOT auto-resume!
+    player.mockCurrentSec = 6.00;
+    [player setRate:1.0f];
+    assert(player.rate > 0.9f);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.14);
+    assert(player.rate < 0.01f);
+    assert(gUserWantsPlaying == NO);
+
+    // 4. Negative C: Near end of timeline (19.9s / 20.0s) -> MUST NOT auto-resume!
+    player.mockCurrentSec = 19.90;
+    [player setRate:1.0f];
+    AuditMockPlayerItem *itemEnd = [[AuditMockPlayerItem alloc] initWithAsset:item3.asset];
+    itemEnd.mockComp = comp3;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [player setRate:0.0f];
+        [player replaceCurrentItemWithPlayerItem:itemEnd];
+        [player seekToTime:CMTimeMakeWithSeconds(19.90, 600) completionHandler:nil];
+        dispatch_semaphore_signal(sem);
+    });
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    drainMainRunLoop(0.08);
+    assert(player.rate < 0.01f);
+
+    // 5. Negative D: Bounded cap — 7 consecutive bg rebuilds stuck at 8.00s (no >=1.0s progress) -> 7th MUST stop!
+    player.mockCurrentSec = 8.00;
+    [player setRate:1.0f];
+    int resumedCount = 0;
+    for (int i = 0; i < 7; i++) {
+        _TtC12AlightMotion17AMCompInstruction *insI = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+        AVMutableVideoComposition *cI = [AVMutableVideoComposition videoComposition];
+        cI.renderSize = CGSizeMake(1080, 1920);
+        cI.frameDuration = CMTimeMake(1, 30);
+        cI.instructions = @[insI];
+        AuditMockPlayerItem *itI = [[AuditMockPlayerItem alloc] initWithAsset:item3.asset];
+        itI.mockComp = cI;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [player setRate:0.0f];
+            [player replaceCurrentItemWithPlayerItem:itI];
+            [player seekToTime:CMTimeMakeWithSeconds(8.00, 600) completionHandler:nil];
+            dispatch_semaphore_signal(sem);
+        });
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+        drainMainRunLoop(0.05);
+        if (player.rate > 0.9f) resumedCount++;
+    }
+    assert(resumedCount == 6);
+    assert(player.rate < 0.01f);
+    assert(player.seekZeroCalls == 0);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V11-BG-REBUILD-RESUME]: Seamless mid-playback updateComp resume, zero 0.00 seek, user/external/EOF/cap respected\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -2246,7 +2580,9 @@ int main(void) {
         test_v10_zero_pixelbuffer_pool_retention(); fflush(stdout);
         test_v10_preview_finish_error_recovery_and_export_passthrough(); fflush(stdout);
         test_v10_adaptive_playback_scale_and_quality_upgrade(); fflush(stdout);
-        printf("ALL 11 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v11_prerender_copy_preserves_ownership_and_stores_frames(); fflush(stdout);
+        test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(); fflush(stdout);
+        printf("ALL 13 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }

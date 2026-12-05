@@ -98,6 +98,27 @@ class EditorPerformanceContractTests(unittest.TestCase):
         self.assertIn("kAMProjSuppressedEditorAccountNavKey", EXPORT_SRC)
         self.assertIn("AMEditorPerformanceIsEditorActive()", CLOUD_SRC)
 
+    def test_v11_prerender_copy_and_bg_rebuild_resume_guards(self):
+        for token in (
+            "gStatPreRenderStored",
+            "gStatPreRenderRejected",
+            "gStatBgRebuildResumed",
+            "gStatCacheMutationSeq",
+            "draftCachedFrames",
+            "installedPreComp",
+            "AMEditorPerfMaybeRefreshPausedFrameOnMain",
+            "AMEditorPerfCancelPendingBgRebuildResumeLocked",
+            "AMEditorPerfExecuteBgRebuildResumeOnMain",
+            "AMEditorPerfWrapSeekCompletionIfBgRebuild",
+            "hooked_AVPlayer_seekComp",
+            "comp.bg_resumed",
+            "item.replace",
+            "pre.start",
+            "pre.done",
+            "pthread_equal",
+        ):
+            self.assertIn(token, PERF_SRC)
+
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
         self.assertIn("-framework Accelerate", MAKEFILE)
