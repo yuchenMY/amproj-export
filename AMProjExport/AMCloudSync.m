@@ -1893,6 +1893,10 @@ static void AMCloudInstallSegmentObserverHooks(void);
 static void AMCloudInstallSubtabObserverHooks(void);
 
 static void AMCloudInstallProjectsHooks(void) {
+    // 仅执行一次全局类表扫描：重复在 applicationDidBecomeActive 遍历 4 万+ ObjC 类会卡死主线程 1 秒以上！
+    static BOOL installedOnce = NO;
+    if (installedOnce) return;
+    installedOnce = YES;
     int count = objc_getClassList(NULL, 0);
     if (count <= 0) return;
     Class __unsafe_unretained *classes =
@@ -2684,6 +2688,10 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
     (void)notification;
+    if (AMEditorPerformanceIsEditorActive()) {
+        // 编辑器活跃期切回前台（如下拉控制中心/录屏）不执行首页云端挂载与类表扫描，杜绝 1 秒卡死。
+        return;
+    }
 #if AMPROJ_BETA_DIAGNOSTICS
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC),
         dispatch_get_main_queue(), ^{ AMCloudCaptureLayoutProbe(@"foreground", nil, -2); });
