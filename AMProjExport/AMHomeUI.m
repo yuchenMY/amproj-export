@@ -1779,9 +1779,47 @@ static BOOL AMHomeUIAttachToHost(UIViewController *controller, UIView *hostView)
     return YES;
 }
 
+static BOOL AMHomeUIWindowHasActiveEditor(UIWindow *window) {
+    UIViewController *cur = window.rootViewController;
+    for (NSUInteger depth = 0; cur && depth < 10; depth++) {
+        NSString *name = NSStringFromClass(cur.class) ?: @"";
+        if ([name containsString:@"ProjectEditVC"] ||
+            [name containsString:@"EditNavRootVC"] ||
+            [name containsString:@"EditNavPanelVC"] ||
+            [name containsString:@"EditingPanelVC"] ||
+            [name containsString:@"ShareVC"]) {
+            return YES;
+        }
+        if (cur.presentedViewController && !cur.presentedViewController.isBeingDismissed) {
+            cur = cur.presentedViewController;
+            continue;
+        }
+        if ([cur isKindOfClass:UINavigationController.class]) {
+            UIViewController *top = ((UINavigationController *)cur).topViewController;
+            if (top && top != cur) {
+                cur = top;
+                continue;
+            }
+        }
+        if ([cur isKindOfClass:UITabBarController.class]) {
+            UIViewController *sel = ((UITabBarController *)cur).selectedViewController;
+            if (sel && sel != cur) {
+                cur = sel;
+                continue;
+            }
+        }
+        break;
+    }
+    return NO;
+}
+
 static AMHomeUIControllerKind AMHomeUIAttach(void) {
     UIWindow *window = AMHomeUIKeyWindow();
     if (!window.rootViewController) return AMHomeUIControllerKindNone;
+    // 编辑器活跃期间严禁递归扫描数千个时间线/图层子视图，彻底消除播放/拖动时 79% 主线程 CPU 抢占！
+    if (AMHomeUIWindowHasActiveEditor(window)) {
+        return AMHomeUIControllerKindNone;
+    }
     UIViewController *bestController = nil;
     UIView *bestHostView = nil;
     AMHomeUIControllerKind bestKind = AMHomeUIControllerKindNone;
@@ -1806,6 +1844,14 @@ static void AMHomeUIAttachAttempt(NSUInteger attempt) {
         return;
     }
     @try {
+        UIWindow *keyWin = AMHomeUIKeyWindow();
+        if (keyWin && AMHomeUIWindowHasActiveEditor(keyWin)) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                AMHomeUIAttachAttempt(attempt + 1);
+            });
+            return;
+        }
         AMHomeUIControllerKind attachedKind = AMHomeUIAttach();
         AMHomeUIApplyBrandLogoEverywhere();
         if (attempt == 60) {

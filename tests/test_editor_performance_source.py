@@ -1,8 +1,12 @@
 import pathlib
+import sys
 import unittest
+
+from tests.run_objc_audit_behavior_tests import run_macos_objc_behavior_suite
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PERF_SRC = (ROOT / "AMProjExport" / "AMEditorPerformance.m").read_text(encoding="utf-8")
+HOME_SRC = (ROOT / "AMProjExport" / "AMHomeUI.m").read_text(encoding="utf-8")
 EXPORT_SRC = (ROOT / "AMProjExport" / "AMProjExport.m").read_text(encoding="utf-8")
 CLOUD_SRC = (ROOT / "AMProjExport" / "AMCloudSync.m").read_text(encoding="utf-8")
 MAKEFILE = (ROOT / "AMProjExport" / "Makefile").read_text(encoding="utf-8")
@@ -15,11 +19,27 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfInstructionIsPreviewMode",
             "hooked_ShareVC_viewWillAppear",
             "atomic_store(&gExportActive, true)",
-            "AMEditorPerfRestoreFullResolutionIfNeeded",
+            "AMEditorPerfRequestRestoreFullResolution",
         ):
             self.assertIn(token, PERF_SRC)
 
-    def test_segmented_prerender_and_cancel_yield(self):
+    def test_safe_subclass_hook_never_uses_raw_method_setImplementation(self):
+        # GEMINI-AUDIT-05: inherited methods must be overridden on subclass via class_addMethod
+        self.assertIn("class_addMethod(cls, sel, replacement, types)", PERF_SRC)
+        self.assertIn("class_replaceMethod(cls, sel, replacement, types)", PERF_SRC)
+        self.assertNotIn("method_setImplementation(", PERF_SRC)
+        for guard in (
+            "isKindOfClass:gClsProjectEditVC",
+            "isKindOfClass:gClsEditingPanelVC",
+            "isKindOfClass:gClsShareVC",
+            "isKindOfClass:gClsTimelineView",
+            "isKindOfClass:gClsProjectPreviewView",
+            "isKindOfClass:gClsTimeScaleView",
+            "isKindOfClass:gClsAMCompositor",
+        ):
+            self.assertIn(guard, PERF_SRC)
+
+    def test_segmented_prerender_and_audit_concurrency_guards(self):
         for token in (
             "COMPRESSION_LZ4",
             "vImageScale_ARGB8888",
@@ -27,48 +47,39 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "kAMPreRenderMemCeil",
             "AMEditorPerfCancelPreRender",
             "AMEditorPerfInvalidateTimeRange",
-            "AMEditorPerfSelectedLayerTimeRange",
-            "cancelAllCGImageGeneration",
-            "finishCancelledRequest",
+            "kept.generation = newGen;",
+            "AMEditorPerfTryCommitFrameEntry",
+            "gInFlightOrigInstrRenders",
+            "AMEditorPerfProcessPendingScaleTransitionsOnMain",
+            "AMEditorPerfHandleDidEnterBackground",
+            "AMEditorPerfHandleDidBecomeActive",
+            "AMEditorPerfAttemptAutoResumeOnStall",
+            "gInternalAutoResuming",
+            "cancelPendingSeeks",
+            "drawsAsynchronously = YES",
             "preComp.renderScale = 1.0f;",
             "AMTimelineCacheBarView",
         ):
             self.assertIn(token, PERF_SRC)
 
-    def test_welcome_scan_and_cloud_overlay_yield_in_editor(self):
+    def test_home_ui_and_welcome_scan_yield_in_editor(self):
+        self.assertIn("AMHomeUIWindowHasActiveEditor", HOME_SRC)
         self.assertIn("AMEditorPerformanceInstall();", EXPORT_SRC)
         self.assertIn("AMEditorPerformanceIsEditorActive()", EXPORT_SRC)
-        self.assertIn("amproj_isKnownSafeOverlayWindow", EXPORT_SRC)
-        self.assertIn("UIModalPresentationOverFullScreen", EXPORT_SRC)
+        self.assertIn("AMEditorPerformanceMarkEditorEntering()", EXPORT_SRC)
+        self.assertIn("AMEditorPerformanceIsEditorActiveOrEntering()", EXPORT_SRC)
+        self.assertIn("kAMProjSuppressedEditorAccountNavKey", EXPORT_SRC)
         self.assertIn("AMEditorPerformanceIsEditorActive()", CLOUD_SRC)
-
-    def test_playback_smart_scale_and_account_popup_suppression(self):
-        for token in (
-            "AMEditorPerfEnterPlaybackScaleIfSafe",
-            "AMEditorPerfBaseScalesForInstruction",
-            "kAMInstrBaseScaleAssocKey",
-            "kAMPlaybackRenderScaleHi",
-            "gBypassCacheForNextRefresh",
-            "aspectChanged",
-            "renderCostMS",
-            "kAMCacheMaxBytesMemWarn",
-            "AMEditorPerformanceMarkEditorEntering",
-            "AMEditorPerformanceIsEditorActiveOrEntering",
-        ):
-            self.assertIn(token, PERF_SRC)
-        for token in (
-            "kAMProjSuppressedEditorAccountNavKey",
-            "amproj_controllerContainsAccountOrNativeAccount",
-            "AMEditorPerformanceMarkEditorEntering()",
-            "AMEditorPerformanceIsEditorActiveOrEntering()",
-        ):
-            self.assertIn(token, EXPORT_SRC)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
         self.assertIn("-framework Accelerate", MAKEFILE)
         self.assertIn("-framework CoreVideo", MAKEFILE)
         self.assertIn("-lcompression", MAKEFILE)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Native Objective-C runtime test runs on macOS")
+    def test_native_objc_audit_behavior_suite(self):
+        run_macos_objc_behavior_suite()
 
 
 if __name__ == "__main__":

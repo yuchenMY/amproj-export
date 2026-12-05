@@ -156,6 +156,14 @@ class CrashTicketUploadTests(unittest.TestCase):
         # r104 的教训：写进 viewDidLoad 等于没写。
         self.assertNotIn("modalPresentationStyle", REPORTER.split("- (void)viewDidLoad", 1)[1].split("}", 1)[0])
 
+    def test_legacy_unclean_exit_migrated_while_preserving_real_crashes(self):
+        # GEMINI-AUDIT-03: migrate & clear legacy kind=unclean_exit, preserve signal/exception
+        self.assertIn("AMProjCrashReportIsLegacyUncleanExitText", REPORTER)
+        self.assertIn("AMProjCrashReportMigrateLegacyUncleanExitIfNeeded", REPORTER)
+        self.assertIn('containsString:@"kind=signal"', REPORTER)
+        self.assertIn('containsString:@"kind=exception"', REPORTER)
+        self.assertIn('isEqualToString:@"kind=unclean_exit"', REPORTER)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18385,28 +18385,30 @@ static void hooked_navigationPush(id self, SEL _cmd,
     AMProjBetaDiagnosticsNote(@"page.push", pushedClassName);
 #endif
 #if AMPROJ_CLOUD_SYNC
+    if ([self isKindOfClass:UINavigationController.class] &&
+        ([pushedClassName isEqualToString:@"AlightMotion.MyAccountVC"] ||
+         [pushedClassName isEqualToString:@"_TtC12AlightMotion11MyAccountVC"]) &&
+        AMEditorPerformanceIsEditorActiveOrEntering()) {
+        UINavigationController *nav = (UINavigationController *)self;
+        amproj_logCriticalEvent(@"cloud.account.editor_push_suppressed", @{
+            @"controller": pushedClassName,
+            @"stack_count": @(nav.viewControllers.count)
+        });
+        objc_setAssociatedObject(nav, kAMProjSuppressedEditorAccountNavKey,
+                                 @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (nav.viewControllers.count == 0 && orig_navigationPush) {
+            // 零开销空白占位（不实例化重量级 AMCloudAccountViewController），随后在 hooked_presentVC 中静默拦截丢弃！
+            UIViewController *placeholder = [[UIViewController alloc] init];
+            orig_navigationPush(self, _cmd, placeholder, NO);
+        }
+        return;
+    }
     UIViewController *accountReplacement = nil;
     if ([self isKindOfClass:UINavigationController.class]) {
         accountReplacement = AMCloudSyncReplacementForNativeAccountPush(
             (UINavigationController *)self, viewController);
     }
     if (accountReplacement && orig_navigationPush) {
-        UINavigationController *nav = (UINavigationController *)self;
-        if (AMEditorPerformanceIsEditorActiveOrEntering()) {
-            // 编辑器打开工程瞬间 AM 原生会先创建 UINavigationController 并 push MyAccountVC，随后立刻 present；
-            // 若栈中已有页面则直接拦截不推入，若是新建容器首帧推入则标记该容器并在 present 阶段彻底拦截，绝不闪跳用户页！
-            amproj_logCriticalEvent(@"cloud.account.editor_push_suppressed", @{
-                @"controller": pushedClassName,
-                @"stack_count": @(nav.viewControllers.count)
-            });
-            objc_setAssociatedObject(nav, kAMProjSuppressedEditorAccountNavKey,
-                                     @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (nav.viewControllers.count > 0) {
-                return;
-            }
-            orig_navigationPush(self, _cmd, accountReplacement, NO);
-            return;
-        }
         amproj_logCriticalEvent(@"cloud.account.native_push_forward", @{
             @"replacement": NSStringFromClass(accountReplacement.class) ?: @""
         });

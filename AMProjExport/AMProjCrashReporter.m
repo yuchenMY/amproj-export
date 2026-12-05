@@ -330,6 +330,38 @@ static BOOL AMProjCrashReportIsDemo(NSString *path) {
     return [text containsString:@"kind=demo"];
 }
 
+// [GEMINI-AUDIT-03] 仅精确识别旧版落盘的无栈 kind=unclean_exit 误报，100% 保留 kind=signal 与 kind=exception 真实崩溃！
+static BOOL AMProjCrashReportIsLegacyUncleanExitText(NSString *text) {
+    if (!text.length) return NO;
+    if ([text containsString:@"kind=signal"] ||
+        [text containsString:@"kind=exception"] ||
+        [text containsString:@"--- backtrace ---"] ||
+        [text containsString:@"--- call stack ---"]) {
+        return NO;
+    }
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([trimmed isEqualToString:@"kind=unclean_exit"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL AMProjCrashReportMigrateLegacyUncleanExitIfNeeded(NSString *path) {
+    if (!path.length) return NO;
+    NSString *text = [NSString stringWithContentsOfFile:path
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    if (!AMProjCrashReportIsLegacyUncleanExitText(text)) return NO;
+    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    [[NSFileManager defaultManager] removeItemAtPath:
+        AMProjCrashPathForName(AMProjCrashPromptMarkName) error:NULL];
+    NSLog(@"[AMProjExport] legacy unclean_exit crash report migrated and cleared");
+    return YES;
+}
+
 void AMProjCrashReporterInstall(void) {
     if (gAMProjCrashInstalled) return;
     gAMProjCrashInstalled = YES;
@@ -369,12 +401,14 @@ void AMProjCrashReporterInstall(void) {
     } @catch (__unused NSException *exception) {
     }
 
-    // 测试入口写下的演示报告一律在新进程启动时清掉：
-    // 否则用户测完、把 App 划掉再开，会被当成真崩溃再弹一次。
+    // 测试入口写下的演示报告与旧版遗留的 kind=unclean_exit 无栈误报一律在新进程启动时清掉，
+    // 100% 保留 kind=signal / kind=exception 真实崩溃报告。
     NSString *demoPath = AMProjCrashPathForName(AMProjCrashReportName);
     if (AMProjCrashReportIsDemo(demoPath)) {
         [[NSFileManager defaultManager] removeItemAtPath:demoPath error:NULL];
         NSLog(@"[AMProjExport] demo crash report cleared on launch");
+    } else {
+        AMProjCrashReportMigrateLegacyUncleanExitIfNeeded(demoPath);
     }
 
     if (previousWasRunning) {
@@ -389,13 +423,19 @@ void AMProjCrashReporterInstall(void) {
         }
     }
 
-    // 监听多任务切换/大退/回前台，精确记录会话状态，避免大退误判。
+    // 监听多任务切换/退后台/终止/回前台，精确区分手动上划退出、系统后台回收与真实前台崩溃。
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:UIApplicationWillResignActiveNotification
                     object:nil
                      queue:NSOperationQueue.mainQueue
                 usingBlock:^(__unused NSNotification *note) {
         AMProjCrashWriteSession(@"inactive");
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+        AMProjCrashWriteSession(@"background");
     }];
     [nc addObserverForName:UIApplicationWillTerminateNotification
                     object:nil
@@ -420,7 +460,11 @@ NSString *AMProjCrashReporterPendingReportPath(void) {
     NSString *path = AMProjCrashPathForName(AMProjCrashReportName);
     NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path
                                                                                error:NULL];
-    return attributes ? path : nil;
+    if (!attributes) return nil;
+    if (AMProjCrashReportMigrateLegacyUncleanExitIfNeeded(path)) {
+        return nil;
+    }
+    return path;
 }
 
 BOOL AMProjCrashReporterHasPendingReport(void) {
@@ -1026,6 +1070,16 @@ void AMProjCrashReporterPresentPromptIfNeeded(void) {
                 AMProjCrashReporterPresentPromptIfNeeded();
             });
         }
+        return;
+    }
+
+    // 若用户已进入工程编辑器，不在编辑器顶部弹出白色横幅遮挡导航与导出按钮（返回首页再提示）
+    UIViewController *topVC = AMProjCrashTopViewController();
+    NSString *topCls = NSStringFromClass(topVC.class) ?: @"";
+    if ([topCls containsString:@"ProjectEditVC"] ||
+        [topCls containsString:@"EditNavRootVC"] ||
+        [topCls containsString:@"EditingPanelVC"] ||
+        [topCls containsString:@"ShareVC"]) {
         return;
     }
 
