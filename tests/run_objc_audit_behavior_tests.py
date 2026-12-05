@@ -619,6 +619,7 @@ extern NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification;
 '''
 
 AVF_IMPL = r'''
+#include <stdatomic.h>
 #import <AVFoundation/AVFoundation.h>
 
 NSNotificationName const AVPlayerItemPlaybackStalledNotification = @"AVPlayerItemPlaybackStalledNotification";
