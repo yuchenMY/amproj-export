@@ -296,6 +296,14 @@ static void (*gAuditBeforeFenceLockHook)(void) = NULL;
 static void (*gAuditDuringBarrierHook)(void) = NULL;
 static void (*gAuditBeforeDispatchLockHook)(void) = NULL;
 static BOOL (*gAuditActiveGestureOverride)(void) = NULL;
+static NSProcessInfoThermalState (*gAuditThermalStateOverride)(void) = NULL;
+
+static inline NSProcessInfoThermalState AMEditorPerfCurrentThermalState(void) {
+    if (gAuditThermalStateOverride) {
+        return gAuditThermalStateOverride();
+    }
+    return NSProcessInfo.processInfo.thermalState;
+}
 
 static CFTimeInterval gEditorEnteringAt = 0;
 static CFTimeInterval gLastInteractionAt = 0;
@@ -1918,7 +1926,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
         AMEditorPerfClearWaitingPreRenderLocked();
         os_unfair_lock_unlock(&gLiveStateLock);
 
-        NSProcessInfoThermalState thermalAtStart = NSProcessInfo.processInfo.thermalState;
+        NSProcessInfoThermalState thermalAtStart = AMEditorPerfCurrentThermalState();
         BOOL criticalThermal = (thermalAtStart >= NSProcessInfoThermalStateCritical);
         uint64_t memCeil = criticalThermal
             ? (kAMPreRenderMemCeil - 80ULL * 1024ULL * 1024ULL) : kAMPreRenderMemCeil;
@@ -2116,7 +2124,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                         atomic_load(&gActiveLiveRenders) > 0) {
                         break;
                     }
-                    NSProcessInfoThermalState loopThermal = NSProcessInfo.processInfo.thermalState;
+                    NSProcessInfoThermalState loopThermal = AMEditorPerfCurrentThermalState();
                     uint64_t loopMemCeil = (loopThermal >= NSProcessInfoThermalStateCritical)
                         ? (kAMPreRenderMemCeil - 80ULL * 1024ULL * 1024ULL) : kAMPreRenderMemCeil;
                     if (AMEditorPerfMemoryFootprintBytes() > loopMemCeil) {
@@ -2149,7 +2157,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                         break;
                     }
 
-                    NSProcessInfoThermalState thermal = NSProcessInfo.processInfo.thermalState;
+                    NSProcessInfoThermalState thermal = AMEditorPerfCurrentThermalState();
                     useconds_t paceUS = (thermal >= NSProcessInfoThermalStateCritical) ? 45000 :
                                         (thermal >= NSProcessInfoThermalStateSerious) ? 12000 :
                                         (thermal >= NSProcessInfoThermalStateFair) ? 3000 : 800;

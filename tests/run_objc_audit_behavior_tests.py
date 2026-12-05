@@ -3809,24 +3809,19 @@ static void test_v15_first_seek_claim_preempt_all_completion_apis(void) {
     printf("PASS [V15-FIRST-SEEK-CLAIM-PREEMPT]: Strict first-seek provenance gate blocks sc/stc x target0/nonzero x nil/nonnil x thread/API preempts while preserving native snap resume\n");
 }
 
-// [V15-THERMAL-CRITICAL-PRERENDER]: Exercises real production AMEditorPerfSchedulePreRenderAfterIdle under
-// swizzled NSProcessInfo.thermalState:
+// [V15-THERMAL-CRITICAL-PRERENDER]: Exercises real production AMEditorPerfSchedulePreRenderAfterIdle via
+// AMEditorPerfCurrentThermalState() override:
 // (A) Critical (th=3) at start runs short-window gentle prerender (>0 and <=45 frames);
 // (B) Escalating th=0 -> th=3 mid-run caps work at <=46 frames instead of 330+;
 // (C) Starting playback during th=3 prerender immediately cancels remaining frames!
 static _Atomic NSInteger gAuditMockThermalState = -1;
-static NSProcessInfoThermalState (*orig_ProcessInfo_thermalState)(id, SEL) = NULL;
-static NSProcessInfoThermalState audit_hooked_ProcessInfo_thermalState(id self, SEL _cmd) {
+static NSProcessInfoThermalState auditThermalStateOverrideFn(void) {
     NSInteger ov = atomic_load(&gAuditMockThermalState);
-    if (ov >= 0) return (NSProcessInfoThermalState)ov;
-    return orig_ProcessInfo_thermalState ? orig_ProcessInfo_thermalState(self, _cmd) : NSProcessInfoThermalStateNominal;
+    return (ov >= 0) ? (NSProcessInfoThermalState)ov : NSProcessInfoThermalStateNominal;
 }
 
 static void test_v15_thermal_critical_prerender_cap_and_cancellations(void) {
-    Method thM = class_getInstanceMethod(NSProcessInfo.class, @selector(thermalState));
-    assert(thM != NULL);
-    orig_ProcessInfo_thermalState = (NSProcessInfoThermalState (*)(id, SEL))method_getImplementation(thM);
-    method_setImplementation(thM, (IMP)audit_hooked_ProcessInfo_thermalState);
+    gAuditThermalStateOverride = auditThermalStateOverrideFn;
 
     atomic_store(&gAppInForeground, true);
     atomic_store(&gExportActive, false);
@@ -3908,11 +3903,11 @@ static void test_v15_thermal_critical_prerender_cap_and_cancellations(void) {
     assert(copyDeltaC >= 2 && copyDeltaC <= 5);
     [player setRate:0.0f];
 
-    // Cleanly restore original NSProcessInfo thermalState and mock toggles
+    // Cleanly restore original thermal override and mock toggles
     atomic_store(&gAuditMockThermalState, -1);
     atomic_store(&gAuditPreRenderReturnValidCGImage, false);
     gAuditPreRenderCopyObserver = nil;
-    method_setImplementation(thM, (IMP)orig_ProcessInfo_thermalState);
+    gAuditThermalStateOverride = NULL;
 
     vc.navigationController = nil;
     vc.isMovingFromParentViewController = YES;
