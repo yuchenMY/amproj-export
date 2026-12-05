@@ -3,7 +3,7 @@ name: Build protected release dylibs
 on:
   push:
     branches: ['codex/dylib-protection-*']
-    paths: ['protection/**', 'AMProjExport/AMDeviceAuthorization*.*', 'AMProjExport/AMDeviceLeaseVerifier.h', 'AMProjExport/AMHomeUI.m', 'AMProjExport/AMCloudSync.m', 'AMProjExport/AMCloudSync.h', 'AMProjExport/AMProjExport.m', 'AMProjExport/AMEditorCustomization.m', 'AMProjExport/AMEditorPerformance.*', 'AMProjExport/AMProjBetaDiagnostics.*', 'AMProjExport/AMProjThreadProbe.*', 'AMProjExport/Makefile', 'server_patches/in_app_update/**', '.github/workflows/protect-dylibs.yml']
+    paths: ['protection/**', 'AMProjExport/AMDeviceAuthorization*.*', 'AMProjExport/AMDeviceLeaseVerifier.h', 'AMProjExport/AMHomeUI.m', 'AMProjExport/AMCloudSync.m', 'AMProjExport/AMCloudSync.h', 'AMProjExport/AMProjExport.m', 'AMProjExport/AMEditorCustomization.m', 'AMProjExport/AMEditorPerformance.*', 'AMProjExport/AMProjCrashReporter.*', 'AMProjExport/AMProjBetaDiagnostics.*', 'AMProjExport/AMProjThreadProbe.*', 'AMProjExport/Makefile', 'server_patches/in_app_update/**', '.github/workflows/protect-dylibs.yml']
   workflow_dispatch:
 
 permissions:

@@ -207,6 +207,10 @@ static BOOL gInternalCompSwap = NO;
 static CFTimeInterval gLastInteractionAt = 0;
 static CFTimeInterval gLastEditActionAt = 0;
 static CFTimeInterval gLastScrollAt = 0;
+static CFTimeInterval gLastPlayToggleTapAt = 0;
+static CFTimeInterval gLastAutoResumeAt = 0;
+static BOOL gUserWantsPlaying = NO;
+static int gConsecutiveAutoResumes = 0;
 static CGFloat gLastScrollOffsetX = 0;
 static CFTimeInterval gLastPerfLogAt = 0;
 static uint64_t gDraftRestoreSeq = 0;
@@ -407,6 +411,30 @@ static void AMEditorPerfEvictLockedToBudget(uint64_t budget) {
         uint64_t sz = (uint64_t)item.payload.length;
         gCacheBytesUsed = (gCacheBytesUsed > sz) ? (gCacheBytesUsed - sz) : 0;
     }
+}
+
+static void AMEditorPerfFreeScratchBuffers(void) {
+    if (gEncodeQueue) {
+        dispatch_async(gEncodeQueue, ^{
+            if (gEncodeRawScratch) {
+                free(gEncodeRawScratch);
+                gEncodeRawScratch = NULL;
+                gEncodeRawScratchCap = 0;
+            }
+            if (gEncodeCompScratch) {
+                free(gEncodeCompScratch);
+                gEncodeCompScratch = NULL;
+                gEncodeCompScratchCap = 0;
+            }
+        });
+    }
+    os_unfair_lock_lock(&gDecodeScratchLock);
+    if (gDecodeScratch) {
+        free(gDecodeScratch);
+        gDecodeScratch = NULL;
+        gDecodeScratchCap = 0;
+    }
+    os_unfair_lock_unlock(&gDecodeScratchLock);
 }
 
 static void AMEditorPerfClearCache(BOOL bumpGeneration) {
@@ -1229,6 +1257,8 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
     }
     os_unfair_lock_unlock(&gLiveStateLock);
     if (isSame) {
+        gUserWantsPlaying = NO;
+        gConsecutiveAutoResumes = 0;
         AMEditorPerfFlushPendingScrub();
         AMEditorPerfCancelPreRender();
         AMEditorPerfRestoreFullResolutionIfNeeded(NO);
@@ -1236,6 +1266,7 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         atomic_store(&gInteracting, false);
         atomic_store(&gEditingParameter, false);
         AMEditorPerfClearCache(YES);
+        AMEditorPerfFreeScratchBuffers();
     }
 }
 
@@ -1279,6 +1310,13 @@ static void AMEditorPerfBindLiveItem(AVPlayer * _Nullable player, AVPlayerItem *
         return;
     }
     gLivePlayerItem = item;
+    // 适当加大前向缓冲窗口，降低重度变形/编组段首次播放时触发 AVPlayer 缓冲枯竭自动暂停的概率
+    @try {
+        if (item.preferredForwardBufferDuration < 2.0) {
+            item.preferredForwardBufferDuration = 2.0;
+        }
+    } @catch (__unused NSException *ex) {
+    }
     AVVideoComposition *vc = item.videoComposition;
     if (vc && !isInternal) {
         // 绝不用降分辨率草稿壳覆盖原始高清合成对象，避免预渲染收到 renderScale != 1.0
@@ -1356,6 +1394,36 @@ static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
     }
 }
 
+static void AMEditorPerfAttemptAutoResumeIfStalled(AVPlayer *player) {
+    if (!player || !atomic_load(&gEditorActive) || atomic_load(&gExportActive)) return;
+    if (!gUserWantsPlaying || atomic_load(&gInteracting)) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - gLastPlayToggleTapAt < 0.45) return;
+    if (now - gLastAutoResumeAt < 0.35 || gConsecutiveAutoResumes >= 3) return;
+
+    os_unfair_lock_lock(&gCacheLock);
+    double dur = gCachedDurationSec;
+    os_unfair_lock_unlock(&gCacheLock);
+    double cur = CMTimeGetSeconds(player.currentTime);
+    if (!isfinite(cur) || (dur > 0.2 && cur >= dur - 0.18)) {
+        gUserWantsPlaying = NO;
+        return;
+    }
+
+    gLastAutoResumeAt = now;
+    gConsecutiveAutoResumes++;
+    __weak AVPlayer *weakPlayer = player;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        AVPlayer *p = weakPlayer;
+        if (!p || !gUserWantsPlaying || !atomic_load(&gEditorActive) || atomic_load(&gInteracting)) return;
+        if (CACurrentMediaTime() - gLastPlayToggleTapAt < 0.45) return;
+        if (p.rate < 0.01f) {
+            [p play];
+        }
+    });
+}
+
 static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
     os_unfair_lock_lock(&gLiveStateLock);
     BOOL isLive = (gLivePlayer == self);
@@ -1363,8 +1431,21 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
     if (isLive) {
         if (rate > 0.01f) {
             // 用户点播放：立即让路后台预渲染，恢复完整分辨率走缓存命中
+            gUserWantsPlaying = YES;
+            gConsecutiveAutoResumes = 0;
             AMEditorPerfCancelPreRender();
             AMEditorPerfRestoreFullResolutionIfNeeded(NO);
+        } else {
+            // 区分用户主动暂停/播到结尾 vs 重度变形段中途缓冲枯竭被意外拉停
+            CFTimeInterval now = CACurrentMediaTime();
+            BOOL userInitiated = (now - gLastPlayToggleTapAt < 0.45) ||
+                (now - gLastInteractionAt < 0.35) ||
+                atomic_load(&gInteracting) ||
+                atomic_load(&gExportActive);
+            if (userInitiated) {
+                gUserWantsPlaying = NO;
+                gConsecutiveAutoResumes = 0;
+            }
         }
     }
     if (orig_AVPlayer_setRate) orig_AVPlayer_setRate(self, _cmd, rate);
@@ -1372,7 +1453,11 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
         CMTime t = [(AVPlayer *)self currentTime];
         double sec = CMTimeGetSeconds(t);
         if (isfinite(sec) && sec >= 0) gLastKnownPlayheadSec = sec;
-        AMEditorPerfSchedulePreRenderAfterIdle(0.25);
+        if (gUserWantsPlaying) {
+            AMEditorPerfAttemptAutoResumeIfStalled((AVPlayer *)self);
+        } else {
+            AMEditorPerfSchedulePreRenderAfterIdle(0.25);
+        }
     }
 }
 
@@ -1532,9 +1617,14 @@ static void hooked_UIControl_sendAction(id self, SEL _cmd, SEL action, id target
         NSString *lower = selName.lowercaseString;
         // 播放/暂停/步进/缩放/全选/诊断等非修改操作不触发缓存清空；
         // 撤销/重做/显隐(眼睛)/删除/拆分/复制/新增/参数控件则标记最近发生过编辑。
-        BOOL isNonEdit =
+        BOOL isPlayPause =
             [lower containsString:@"play"] ||
-            [lower containsString:@"pause"] ||
+            [lower containsString:@"pause"];
+        if (isPlayPause) {
+            gLastPlayToggleTapAt = CACurrentMediaTime();
+        }
+        BOOL isNonEdit =
+            isPlayPause ||
             [lower containsString:@"step"] ||
             [lower containsString:@"seek"] ||
             [lower containsString:@"zoom"] ||
@@ -1934,22 +2024,52 @@ void AMEditorPerformanceInstall(void) {
         AMEditorPerfSwizzle(UIControl.class, @selector(sendAction:to:forEvent:),
                             (IMP)hooked_UIControl_sendAction, (IMP *)&orig_UIControl_sendAction);
 
-        // 5. 内存告警 & 退后台即时释放缓存，守护峰值内存
+        // 5. 播放缓冲枯竭自动续播 + 内存告警/退后台深度瘦身（降低后台被 iOS 杀掉重启的概率）
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserverForName:AVPlayerItemPlaybackStalledNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+            os_unfair_lock_lock(&gLiveStateLock);
+            AVPlayerItem *item = gLivePlayerItem;
+            AVPlayer *player = gLivePlayer;
+            os_unfair_lock_unlock(&gLiveStateLock);
+            if (item && note.object == item && player) {
+                AMEditorPerfAttemptAutoResumeIfStalled(player);
+            }
+        }];
+        [nc addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+            os_unfair_lock_lock(&gLiveStateLock);
+            AVPlayerItem *item = gLivePlayerItem;
+            os_unfair_lock_unlock(&gLiveStateLock);
+            if (item && note.object == item) {
+                gUserWantsPlaying = NO;
+                gConsecutiveAutoResumes = 0;
+            }
+        }];
         [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
                         object:nil
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *note) {
             AMEditorPerfCancelPreRender();
             AMEditorPerfClearCache(NO);
+            AMEditorPerfFreeScratchBuffers();
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *note) {
+            gUserWantsPlaying = NO;
+            gConsecutiveAutoResumes = 0;
+            AMEditorPerfFlushPendingScrub();
             AMEditorPerfCancelPreRender();
             AMEditorPerfRestoreFullResolutionIfNeeded(NO);
             AMEditorPerfClearCache(NO);
+            AMEditorPerfFreeScratchBuffers();
+            [NSURLCache.sharedURLCache removeAllCachedResponses];
         }];
 
         NSLog(@"[AMProjExport] AMEditorPerformance installed (Build 865)");

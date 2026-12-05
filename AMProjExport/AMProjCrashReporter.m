@@ -198,6 +198,7 @@ static void AMProjCrashWriteReport(NSString *body) {
     }
 }
 
+__attribute__((unused))
 static void AMProjCrashRecordUncleanExit(NSString *reason) {
     NSMutableString *text = [NSMutableString string];
     [text appendString:@"猫鹤AM 崩溃报告\n"];
@@ -381,13 +382,33 @@ void AMProjCrashReporterInstall(void) {
         if (!AMProjCrashReportIsDemo(existing)) {
             BOOL hasBody = [NSData dataWithContentsOfFile:existing].length > 0;
             if (!hasBody) {
-                // 信号处理器多半没跑起来（被 SIGKILL / watchdog 杀掉），
-                // 这里补一份「上一轮没正常结束」的最小报告。
-                AMProjCrashNote(@"session: 上一轮异常结束（无信号处理器报告）");
-                AMProjCrashRecordUncleanExit(@"unclean_exit");
+                // 没有信号/异常栈时大多是用户大退（多任务上划杀进程）或系统回收，
+                // 只写一条面包屑，不再伪造弹窗误报「上次崩溃了」。
+                AMProjCrashNote(@"session: 上一轮无信号报告结束（大退或系统回收，已忽略弹窗）");
             }
         }
     }
+
+    // 监听多任务切换/大退/回前台，精确记录会话状态，避免大退误判。
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:UIApplicationWillResignActiveNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+        AMProjCrashWriteSession(@"inactive");
+    }];
+    [nc addObserverForName:UIApplicationWillTerminateNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+        AMProjCrashWriteSession(@"terminated");
+    }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+        AMProjCrashWriteSession(@"running");
+    }];
 
     AMProjCrashWriteSession(@"running");
     AMProjCrashNote(@"launch: %@", AMProjCrashBuildTag());
