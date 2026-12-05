@@ -3114,9 +3114,12 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     AuditTrackableRequest *reqB = makeReq(90);
     [compObj startVideoCompositionRequest:reqA];
     assert(compObj.nativeStartCalls == 1);
-    // B arrives while cache has NO frame 90 -> real cache miss -> parks in gPendingScrubRequest!
+    // B arrives during scrub interaction while cache has NO frame 90 -> real cache miss -> parks in gPendingScrubRequest!
     assert(AMEditorPerfLookupFrame(gActiveProjectSessionID, 90, 0) == nil);
+    atomic_store(&gInteracting, true);
     [compObj startVideoCompositionRequest:reqB];
+    atomic_store(&gInteracting, false);
+    gLastInteractionAt = 0;
     assert(compObj.nativeStartCalls == 1); // B parked, did not start native render
     os_unfair_lock_lock(&gLiveStateLock);
     assert(gLiveRendersInFlightLocked == 1);
@@ -3170,7 +3173,10 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     AuditTrackableRequest *reqB2 = makeReq(91);
     int nativeBefore2 = compObj.nativeStartCalls;
     [compObj startVideoCompositionRequest:reqA2];
+    atomic_store(&gInteracting, true);
     [compObj startVideoCompositionRequest:reqB2];
+    atomic_store(&gInteracting, false);
+    gLastInteractionAt = 0;
     assert(compObj.nativeStartCalls == nativeBefore2 + 1);
     int initNegPlay = atomic_load(&gAuditPreRenderGenInitCount);
     [player1 setRate:0.0f];
@@ -3198,7 +3204,10 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     AuditTrackableRequest *reqA3 = makeReq(92);
     AuditTrackableRequest *reqB3 = makeReq(92);
     [compObj startVideoCompositionRequest:reqA3];
+    atomic_store(&gInteracting, true);
     [compObj startVideoCompositionRequest:reqB3];
+    atomic_store(&gInteracting, false);
+    gLastInteractionAt = 0;
     int initNegSwitch = atomic_load(&gAuditPreRenderGenInitCount);
     [player1 setRate:0.0f];
     drainMainRunLoop(0.30);
