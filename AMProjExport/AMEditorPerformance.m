@@ -3373,6 +3373,7 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gActiveProjectEditVC = (UIViewController *)self;
         gActiveProjectSessionID = expectedSessionID;
         gLiveBoundSessionID = 0;
+        gLastExplicitEditAt = 0;
         gLivePlayer = nil;
         gLivePlayerItem = nil;
         gOrigVideoComp = nil;
@@ -3473,6 +3474,7 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gActiveProjectEditVC = nil;
         gActiveProjectSessionID = 0;
         gLiveBoundSessionID = 0;
+        gLastExplicitEditAt = 0;
         gLivePlayer = nil;
         gLivePlayerItem = nil;
         gOrigVideoComp = nil;

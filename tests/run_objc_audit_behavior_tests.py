@@ -4027,22 +4027,26 @@ static void test_v16_defer_local_duration_during_playback_and_flush(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
 
-    NSObject *nav = [NSObject new];
+    UINavigationController *nav = [[UINavigationController alloc] init];
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc];
     vc.navigationController = nav;
-    UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
-    vc.view = root;
-    [vc viewWillAppear:NO];
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
 
     AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
     AVAsset *compAsset = [[AVAsset alloc] init];
     AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:compAsset];
-    AVVideoComposition *comp = [[AVVideoComposition alloc] init];
-    item.videoComposition = comp;
-    player.currentItem = item;
-    AVPlayerLayer *layer = [AVPlayerLayer new];
-    [root.layer addSublayer:layer];
-    layer.player = player;
+    _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1440, 1080);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[ins];
+    item.mockComp = comp;
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
 
     // A. Positive: during active playback, local file:// @[@"duration"] is deferred (prevents SceneComp rebuild)
     [player setRate:1.0f];
@@ -4167,24 +4171,29 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
 
-    NSObject *nav2 = [NSObject new];
+    UINavigationController *nav2 = [[UINavigationController alloc] init];
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav2.viewControllers = @[vc];
     vc.navigationController = nav2;
-    UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
-    vc.view = root;
-    [vc viewWillAppear:NO];
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
 
     AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.resetTimeOnReplace = YES;
+    player.replaceResetToSec = 0.0;
     AVAsset *asset = [[AVAsset alloc] init];
     AuditMockPlayerItem *item1 = [[AuditMockPlayerItem alloc] initWithAsset:asset];
-    AVVideoComposition *comp1 = [[AVVideoComposition alloc] init];
+    _TtC12AlightMotion17AMCompInstruction *ins1 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
     comp1.renderSize = CGSizeMake(1920, 1080);
+    comp1.frameDuration = CMTimeMake(1, 30);
     comp1.renderScale = 1.0f;
-    item1.videoComposition = comp1;
-    player.currentItem = item1;
-    AVPlayerLayer *layer = [AVPlayerLayer new];
-    [root.layer addSublayer:layer];
-    layer.player = player;
+    comp1.instructions = @[ins1];
+    item1.mockComp = comp1;
+    player.mockItem = item1;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
 
     // A. When already playing at adaptive scale 0.50, external setVideoComposition: with renderScale=1.00
     // immediately re-requests 0.50 playback scale instead of stalling 6 frames at full res!
@@ -4193,9 +4202,12 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     drainMainRunLoop(0.05);
     assert(item1.videoComposition.renderScale < 0.55f);
 
-    AVVideoComposition *comp2 = [[AVVideoComposition alloc] init];
+    _TtC12AlightMotion17AMCompInstruction *ins2 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp2 = [AVMutableVideoComposition videoComposition];
     comp2.renderSize = CGSizeMake(1920, 1080);
+    comp2.frameDuration = CMTimeMake(1, 30);
     comp2.renderScale = 1.0f;
+    comp2.instructions = @[ins2];
     item1.videoComposition = comp2;
     drainMainRunLoop(0.06);
     assert(item1.videoComposition.renderScale < 0.55f);
@@ -4204,7 +4216,7 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     // waits briefly until ReadyToPlay (status=1) and cur updates, resuming with ZERO wasted retry seeks!
     player.mockCurrentSec = 9.20;
     AuditMockPlayerItem *item2 = [[AuditMockPlayerItem alloc] initWithAsset:asset];
-    item2.videoComposition = comp2;
+    item2.mockComp = comp2;
     item2.status = 0; // simulate AVPlayerItemStatusUnknown right after replace
     player.nextSeekCustomEnabled = YES;
     player.nextSeekShouldFinish = YES;
@@ -4234,7 +4246,7 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     // C. Negative: if item IS ReadyToPlay (status=1) yet truly stuck at 0.00, bounded retry seek still fires!
     player.mockCurrentSec = 9.50;
     AuditMockPlayerItem *item3 = [[AuditMockPlayerItem alloc] initWithAsset:asset];
-    item3.videoComposition = comp2;
+    item3.mockComp = comp2;
     item3.status = 1;
     player.nextSeekCustomEnabled = YES;
     player.nextSeekShouldFinish = YES;
@@ -4324,24 +4336,26 @@ static void test_v16_project_fingerprint_cache_retention_and_invalidation(void) 
     NSMutableArray *navKeepers = [NSMutableArray array];
     void (^enterProject)(_TtC12AlightMotion13ProjectEditVC **, AuditMockPlayer **, NSString *, double, CGSize) =
         ^(_TtC12AlightMotion13ProjectEditVC **vcOut, AuditMockPlayer **pOut, NSString *mPath, double sec, CGSize rsz) {
-            NSObject *navObj = [NSObject new];
+            UINavigationController *navObj = [[UINavigationController alloc] init];
             [navKeepers addObject:navObj];
             _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+            navObj.viewControllers = @[vc];
             vc.navigationController = navObj;
-            UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
-            vc.view = root;
-            [vc viewWillAppear:NO];
+            _TtC12AlightMotion18ProjectPreviewView *preview =
+                [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+            [vc.view addSubview:preview];
             AuditMockPlayer *p = [[AuditMockPlayer alloc] init];
             AVAsset *a = makeProjectAsset(mPath, sec);
             AuditMockPlayerItem *it = [[AuditMockPlayerItem alloc] initWithAsset:a];
-            AVVideoComposition *c = [[AVVideoComposition alloc] init];
+            _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+            AVMutableVideoComposition *c = [AVMutableVideoComposition videoComposition];
             c.renderSize = rsz;
             c.frameDuration = CMTimeMake(1, 30);
-            it.videoComposition = c;
-            p.currentItem = it;
-            AVPlayerLayer *l = [AVPlayerLayer new];
-            [root.layer addSublayer:l];
-            l.player = p;
+            c.instructions = @[ins];
+            it.mockComp = c;
+            p.mockItem = it;
+            [preview.playerLayer setPlayer:p];
+            [vc viewWillAppear:NO];
             drainMainRunLoop(0.03);
             dispatch_sync(gDiskCacheQueue, ^{});
             if (vcOut) *vcOut = vc;
