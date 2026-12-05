@@ -10,6 +10,9 @@
    不许另开一套或做离线放行。
 """
 
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -139,15 +142,32 @@ class CrashTicketUploadTests(unittest.TestCase):
 
     def test_prompt_is_a_top_banner_plus_bottom_sheet(self):
         sheet = REPORTER.split("AMProjCrashSheet : UIViewController", 1)[1]
-        for label in ("发送日志", "复制日志", "以后再说", "上次崩溃了"):
+        for label in ("发送日志", "复制日志", "暂不发送", "清除本地日志", "上次崩溃了"):
             self.assertIn(label, sheet)
         self.assertIn("不含你的作品内容", sheet)
-        # 顶部细横幅（不挡操作）→ 点开才进抽屉；主按钮是黑色实心，不再用渐变。
+        # 顶部细横幅（不挡操作）→ 点开才进抽屉；主按钮不使用渐变或 UIAlertController。
         banner = REPORTER.split("AMProjCrashBanner : UIView", 1)[1]
         self.assertIn("上次崩溃了", banner)
         self.assertIn("发送", banner)
         self.assertNotIn("CAGradientLayer", REPORTER)
         self.assertNotIn("UIAlertController", REPORTER)
+
+    def test_no_unclean_exit_fabrication_and_legacy_migration(self):
+        # 手动滑后台/系统回收/覆盖更新不再伪造 unclean_exit，并自动迁移清理旧遗留。
+        self.assertNotIn("AMProjCrashRecordUncleanExit", REPORTER)
+        self.assertIn("AMProjCrashReportIsUncleanExit", REPORTER)
+        self.assertIn("legacy unclean_exit crash report cleared on launch", REPORTER)
+        self.assertIn("AMProjCrashStateFileName", REPORTER)
+
+    def test_prompt_ack_persists_atomically_and_preserves_real_report(self):
+        self.assertIn("AMProjExport.crashprompt.json", REPORTER)
+        self.assertIn("AMProjCrashMarkReportAcknowledged", REPORTER)
+        self.assertIn("AMProjCrashIsReportAcknowledged", REPORTER)
+        self.assertIn("acknowledged_sha256", REPORTER)
+        self.assertIn("AMProjCrashReporterHasRealReport", REPORTER_H)
+        self.assertIn("AMProjCrashReporterPresentManualSheetFrom", REPORTER_H)
+        self.assertIn("AMProjCrashReporterPresentManualSheetFrom", CLOUD)
+        self.assertIn('@"崩溃日志"', CLOUD)
 
     def test_card_modal_style_set_before_present(self):
         init = REPORTER.split("AMProjCrashSheet", 1)[1].split("- (instancetype)init {", 1)[1]
@@ -163,6 +183,30 @@ class CrashTicketUploadTests(unittest.TestCase):
         self.assertIn('containsString:@"kind=signal"', REPORTER)
         self.assertIn('containsString:@"kind=exception"', REPORTER)
         self.assertIn('isEqualToString:@"kind=unclean_exit"', REPORTER)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires Foundation/CommonCrypto")
+    def test_real_crash_ack_persistence_and_unclean_exit_classification(self):
+        consts = REPORTER[REPORTER.index("static NSString *const AMProjCrashReportName"):
+                          REPORTER.index("// 面包屑：")]
+        path_helper = REPORTER[REPORTER.index("static NSString *AMProjCrashPathForName("):
+                               REPORTER.index("static NSString *AMProjCrashLibraryDirectory(")]
+        ack_helpers = REPORTER[REPORTER.index("static NSString *AMProjCrashPersistentPathForName("):
+                               REPORTER.index("static void AMProjCrashCopyPath(")]
+        fixture = (ROOT / "tests/crash_reporter_ack_smoke.m").read_text(encoding="utf-8")
+        fixture = fixture.replace("// AMPROJ_CRASH_ACK_HELPERS", consts + "\n" + path_helper + "\n" + ack_helpers)
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            src = temp / "crash_ack.m"
+            binary = temp / "crash_ack"
+            src.write_text(fixture, encoding="utf-8")
+            compiled = subprocess.run([
+                "clang", "-fobjc-arc", "-framework", "Foundation",
+                str(src), "-o", str(binary),
+            ], capture_output=True, text=True, timeout=60)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(binary), str(temp)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("CRASH_REPORTER_ACK_PASS", result.stdout)
 
 
 if __name__ == "__main__":

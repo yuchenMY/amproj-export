@@ -20,11 +20,17 @@ FOUNDATION_EXPORT void AMProjCrashReporterMarkForegrounded(void);
 /// 是否有待处理的崩溃报告。
 FOUNDATION_EXPORT BOOL AMProjCrashReporterHasPendingReport(void);
 
+/// 是否存在保留在本地的真实崩溃日志（signal/exception，不含 demo/unclean_exit）。
+FOUNDATION_EXPORT BOOL AMProjCrashReporterHasRealReport(void);
+
 /// 待处理报告的绝对路径（没有则返回 nil）。
 FOUNDATION_EXPORT NSString *_Nullable AMProjCrashReporterPendingReportPath(void);
 
-/// 在窗口就绪后调用一次：有新报告就弹「上次闪退了」提示。
+/// 在窗口就绪后调用一次：有未确认的真实崩溃报告就弹「上次崩溃了」提示。
 FOUNDATION_EXPORT void AMProjCrashReporterPresentPromptIfNeeded(void);
+
+/// 手动查看并操作已保留的真实崩溃日志（供「猫鹤账户」页右上角入口调用）。
+FOUNDATION_EXPORT void AMProjCrashReporterPresentManualSheetFrom(UIViewController *_Nullable presenter);
 
 /// 丢弃待处理报告（用户主动删除 / 上传成功后）。
 FOUNDATION_EXPORT void AMProjCrashReporterDiscardPending(void);

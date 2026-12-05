@@ -1,5 +1,6 @@
 #import "AMCloudSync.h"
 #import "AMCloudPlugins.h"
+#import "AMProjCrashReporter.h"
 #import "AMDebugTransport.h"
 #import "AMEditorCustomization.h"
 #import "AMEditorPerformance.h"
@@ -2154,6 +2155,7 @@ static NSString *AMCloudBackupTabStyleScript(void) {
             initWithBarButtonSystemItem:UIBarButtonSystemItemClose
                                  target:self action:@selector(closeAccountWebsite)];
     }
+    [self refreshCrashLogBarButton];
 
     self.spinner = [[UIActivityIndicatorView alloc]
         initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -2296,6 +2298,25 @@ static NSString *AMCloudBackupTabStyleScript(void) {
     } else {
         [self.navigationController popViewControllerAnimated:YES];
     }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshCrashLogBarButton];
+}
+
+- (void)refreshCrashLogBarButton {
+    if (![self.page isEqualToString:@"backup"] && AMProjCrashReporterHasRealReport()) {
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+            initWithTitle:@"崩溃日志" style:UIBarButtonItemStylePlain
+                   target:self action:@selector(openSavedCrashLog)];
+    } else {
+        self.navigationItem.rightBarButtonItem = nil;
+    }
+}
+
+- (void)openSavedCrashLog {
+    AMProjCrashReporterPresentManualSheetFrom(self);
 }
 
 - (void)userContentController:(WKUserContentController *)userContentController
@@ -5437,7 +5458,29 @@ static void AMCloudCaptureLayoutProbe(NSString *phase, UIView *header, NSInteger
         @"navigation": AMCloudClassName(self.navigationController),
         @"presenting": AMCloudClassName(self.presentingViewController)
     });
+    [self refreshCrashLogRightBarItems];
     [self ensureAccountReady];
+}
+
+- (void)refreshCrashLogRightBarItems {
+    UIBarButtonItem *refresh = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self
+        action:@selector(reloadCloudData)];
+    UIBarButtonItem *create = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self
+        action:@selector(createCloudProject)];
+    if (AMProjCrashReporterHasRealReport()) {
+        UIBarButtonItem *crashLog = [[UIBarButtonItem alloc]
+            initWithTitle:@"崩溃日志" style:UIBarButtonItemStylePlain
+                   target:self action:@selector(openSavedCrashLog)];
+        self.navigationItem.rightBarButtonItems = @[create, refresh, crashLog];
+    } else {
+        self.navigationItem.rightBarButtonItems = @[create, refresh];
+    }
+}
+
+- (void)openSavedCrashLog {
+    AMProjCrashReporterPresentManualSheetFrom(self);
 }
 
 - (void)ensureAccountReady {

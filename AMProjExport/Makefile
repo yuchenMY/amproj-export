@@ -8,7 +8,7 @@ RAW_CC = $(shell xcrun --sdk iphoneos -f clang)
 SWIFT_LIBDIR = $(dir $(shell xcrun -f swiftc))../lib/swift/iphoneos
 LEGACY_862 ?= 0
 DIAGNOSTIC_BUILD_ID ?= $(shell git rev-parse --short=12 HEAD)-beta
-RELEASE_CODE ?= 186
+RELEASE_CODE ?= 187
 CLIENT_BUILD_ID ?= $(shell git rev-parse --short=12 HEAD)
 CLIENT_RELEASE_DATE ?= $(shell TZ=Asia/Shanghai date +%Y%m%d)
 CFLAGS = -arch arm64 -dynamiclib -isysroot $(SDK) \

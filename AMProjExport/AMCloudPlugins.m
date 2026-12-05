@@ -139,6 +139,7 @@ static NSDictionary<NSString *, id> *AMCloudActiveState = nil;
 static uint64_t AMCloudAuthorizationGeneration = 0;
 static uint64_t AMCloudActiveAuthorizationGeneration = 0;
 static void *AMCloudPluginsMutationQueueKey = &AMCloudPluginsMutationQueueKey;
+static BOOL AMCloudServingCacheWiped = NO;
 
 // Bundle resource lookups are on the native effect-discovery path and can be
 // repeated dozens of times while the browser is scrolling.  The catalog is
@@ -872,11 +873,94 @@ static NSData *AMCloudPluginsReadContentData(NSURL *URL) {
     return AMCloudPluginsDecryptContentData(raw, nil);
 }
 
+static NSURL *AMCloudPluginsServeRootURL(void) {
+    NSURL *serveRoot = [NSFileManager.defaultManager
+        URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    return [serveRoot URLByAppendingPathComponent:@"AMCloudPluginsServe"
+                                      isDirectory:YES];
+}
+
+static id AMCloudPluginsServeLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [NSObject new];
+    });
+    return lock;
+}
+
+static NSMutableDictionary<NSString *, NSURL *> *AMCloudPluginsServedRegistry(void) {
+    static NSMutableDictionary<NSString *, NSURL *> *registry = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        registry = [NSMutableDictionary dictionary];
+    });
+    return registry;
+}
+
+static void AMCloudPluginsRecordServedFile(NSURL *destination, NSURL *sourceURL) {
+    if (!destination.path.length || !sourceURL.path.length) return;
+    @synchronized (AMCloudPluginsServeLock()) {
+        AMCloudPluginsServedRegistry()[destination.path] = sourceURL;
+        AMCloudServingCacheWiped = NO;
+    }
+}
+
+static void AMCloudPluginsClearServedRegistry(void) {
+    @synchronized (AMCloudPluginsServeLock()) {
+        [AMCloudPluginsServedRegistry() removeAllObjects];
+    }
+}
+
+static BOOL AMCloudPluginsIsAuthorizedForServing(void) {
+    @synchronized (NSBundle.class) {
+        return AMCloudActiveState != nil &&
+            AMCloudActiveAuthorizationGeneration != 0 &&
+            AMCloudActiveAuthorizationGeneration == AMCloudAuthorizationGeneration;
+    }
+}
+
+static NSString *AMCloudPluginsNormalizeServingImageReference(NSString *value) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *normalized = [value stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!normalized.length || [normalized containsString:@"://"] ||
+        [normalized hasPrefix:@"/"] || [normalized hasPrefix:@"\\"] ||
+        [normalized hasPrefix:@"@"]) return nil;
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"\\"
+                                                       withString:@"/"];
+    while ([normalized hasPrefix:@"./"]) {
+        normalized = [normalized substringFromIndex:2];
+    }
+    if (normalized.length > @"BuiltinEffects/".length &&
+        [[normalized substringToIndex:@"BuiltinEffects/".length]
+            caseInsensitiveCompare:@"BuiltinEffects/"] == NSOrderedSame) {
+        normalized = [normalized substringFromIndex:@"BuiltinEffects/".length];
+    }
+    if (!AMCloudPluginsResourceNameIsSafe(normalized)) return nil;
+    NSString *extension = normalized.pathExtension.lowercaseString;
+    if (![@[@"png", @"jpg", @"jpeg", @"webp"] containsObject:extension]) {
+        return nil;
+    }
+    return [normalized.pathComponents componentsJoinedByString:@"/"];
+}
+
 static BOOL AMCloudPluginsWriteServingFile(NSData *data, NSURL *destination) {
     NSNumber *exists = nil;
+    NSNumber *fileSize = nil;
     if ([destination getResourceValue:&exists forKey:NSURLIsRegularFileKey error:nil] &&
-        exists.boolValue) return YES;
+        exists.boolValue &&
+        [destination getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil] &&
+        fileSize.unsignedIntegerValue == data.length) {
+        return YES;
+    }
     NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *serveRoot = AMCloudPluginsServeRootURL();
+    if (serveRoot) {
+        [manager createDirectoryAtURL:serveRoot withIntermediateDirectories:YES
+                           attributes:@{NSFilePosixPermissions: @0700} error:nil];
+        [serveRoot setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
     if (![manager createDirectoryAtURL:destination.URLByDeletingLastPathComponent
             withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700}
             error:nil]) return NO;
@@ -886,34 +970,89 @@ static BOOL AMCloudPluginsWriteServingFile(NSData *data, NSURL *destination) {
     return YES;
 }
 
-// 运行时 AM 通过 Bundle Hook 拿到的是文件路径；密文文件在这里解到
-// Caches 临时副本返回（退后台/授权失效即清）。明文（未迁移存量）原样返回。
+// 运行时 AM 通过 Bundle Hook 拿到的是文件路径；所有云端效果文件都经由
+// Caches 临时明文副本提供（无论磁盘上是已加密 AMPE1 还是尚未完成后台加密的
+// 明文），避免异步原地加密把 AM 已缓存的 thumbURL 变成密文。退后台/授权失效
+// 整目录清除，回前台或复权时按进程内记录原路径无损还原。
 static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
     if (!cloudURL || !AMCloudPluginsURLIsUnderCloudRoot(cloudURL)) return cloudURL;
     NSData *raw = [NSData dataWithContentsOfURL:cloudURL options:0 error:nil];
-    if (!raw.length || !AMCloudPluginsContentDataIsEncrypted(raw)) return cloudURL;
-    NSData *plain = AMCloudPluginsDecryptContentData(raw, nil);
+    if (!raw.length) return nil;
+    NSData *plain = AMCloudPluginsContentDataIsEncrypted(raw)
+        ? AMCloudPluginsDecryptContentData(raw, nil) : raw;
     if (!plain.length) return nil;
 
-    // 效果列表从 XML 所在目录查找 thumb 指向的相对路径。
-    NSString *thumbnailPath = nil;
-    NSData *thumbnail = nil;
+    // 效果列表在启动解析 XML 时通过 URL(string: thumb, relativeTo: xmlURL)
+    // 永久缓存缩略图路径；这里把所有关联缩略图/贴图一并解到同目录对应相对路径下。
+    NSMutableDictionary<NSString *, NSData *> *companionData = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSURL *> *companionSources = [NSMutableDictionary dictionary];
     if ([cloudURL.pathExtension caseInsensitiveCompare:@"xml"] == NSOrderedSame) {
         AMCloudPluginsEffectIdentityParser *effect = AMCloudPluginsParseEffectData(plain, nil);
-        NSString *reference = effect.rootAttributes[@"thumb"];
-        if (AMCloudPluginsResourceNameIsSafe(reference) && ![reference containsString:@"\\"] &&
-            [@[@"png", @"jpg", @"jpeg", @"webp"] containsObject:reference.pathExtension.lowercaseString]) {
-            thumbnailPath = reference;
-            NSURL *source = [cloudURL.URLByDeletingLastPathComponent
-                URLByAppendingPathComponent:thumbnailPath];
-            thumbnail = AMCloudPluginsReadContentData(source);
+        NSMutableArray<NSString *> *rawCandidates = [NSMutableArray array];
+        for (NSString *attrKey in @[@"thumb", @"bgthumb", @"thumbnail"]) {
+            NSString *value = effect.rootAttributes[attrKey];
+            if (value.length) [rawCandidates addObject:value];
+        }
+        for (NSString *refPath in effect.referencedPaths ?: [NSSet set]) {
+            if (refPath.length) [rawCandidates addObject:refPath];
+        }
+        if (!effect.rootAttributes[@"thumb"].length) {
+            NSString *stem = cloudURL.lastPathComponent.stringByDeletingPathExtension;
+            if (stem.length) {
+                [rawCandidates addObject:[NSString stringWithFormat:@"thumb/%@.webp", stem]];
+                [rawCandidates addObject:[NSString stringWithFormat:@"thumb/%@_bg.webp", stem]];
+                [rawCandidates addObject:[NSString stringWithFormat:@"thumb/%@.png", stem]];
+            }
+        }
+        NSURL *cloudDir = cloudURL.URLByDeletingLastPathComponent.URLByStandardizingPath;
+        NSString *cloudDirPrefix = [cloudDir.path stringByAppendingString:@"/"];
+        NSURL *bundledDir = AMCloudPluginsBundledEffectsURL().URLByStandardizingPath;
+        NSString *bundledDirPrefix = bundledDir.path.length
+            ? [bundledDir.path stringByAppendingString:@"/"] : nil;
+        for (NSString *rawRef in rawCandidates) {
+            NSString *relativePath = AMCloudPluginsNormalizeServingImageReference(rawRef);
+            if (!relativePath.length || companionData[relativePath]) continue;
+            NSURL *source = [[cloudDir URLByAppendingPathComponent:relativePath]
+                URLByStandardizingPath];
+            NSData *imageData = nil;
+            if (source.path.length && [source.path hasPrefix:cloudDirPrefix]) {
+                imageData = AMCloudPluginsReadContentData(source);
+            }
+            if (!imageData.length && bundledDirPrefix.length) {
+                NSURL *bundledSource = [[bundledDir URLByAppendingPathComponent:relativePath]
+                    URLByStandardizingPath];
+                if (bundledSource.path.length &&
+                    [bundledSource.path hasPrefix:bundledDirPrefix]) {
+                    NSData *bundledBytes = [NSData dataWithContentsOfURL:bundledSource
+                                                                 options:0 error:nil];
+                    if (bundledBytes.length) {
+                        source = bundledSource;
+                        imageData = bundledBytes;
+                    }
+                }
+            }
+            if (!imageData.length) continue;
+            companionData[relativePath] = imageData;
+            companionSources[relativePath] = source;
+            // 若 XML 原文带了 "BuiltinEffects/..." 前缀，也在原相对路径下留一份映射。
+            NSString *trimmedRaw = [[rawRef stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+            while ([trimmedRaw hasPrefix:@"./"]) {
+                trimmedRaw = [trimmedRaw substringFromIndex:2];
+            }
+            if (trimmedRaw.length && ![trimmedRaw isEqualToString:relativePath] &&
+                AMCloudPluginsResourceNameIsSafe(trimmedRaw) &&
+                !companionData[trimmedRaw]) {
+                companionData[trimmedRaw] = imageData;
+                companionSources[trimmedRaw] = source;
+            }
         }
     }
-    NSURL *serveRoot = [NSFileManager.defaultManager
-        URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    serveRoot = [serveRoot URLByAppendingPathComponent:@"AMCloudPluginsServe"
-                                           isDirectory:YES];
-    // XML 或缩略图更新后使用新路径，避免沿用旧缓存。
+    NSURL *serveRoot = AMCloudPluginsServeRootURL();
+    // 以路径 + 解密后明文 + 伴生图明文计算目录键：
+    // 1) 明文迁移到 AMPE1 加密后目录键不变，不破坏 AM 已缓存路径；
+    // 2) XML 或缩略图内容更新后生成新路径，避免沿用旧缓存。
     NSData *pathData = [cloudURL.path dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(pathData.bytes, (CC_LONG)pathData.length, digest);
@@ -921,31 +1060,107 @@ static NSURL *AMCloudPluginsServingURLForCloudURL(NSURL *cloudURL) {
     for (NSUInteger index = 0; index < 8; index++) {
         [key appendFormat:@"%02x", digest[index]];
     }
-    CC_SHA256(raw.bytes, (CC_LONG)raw.length, digest);
+    CC_SHA256(plain.bytes, (CC_LONG)plain.length, digest);
     for (NSUInteger index = 0; index < 8; index++) {
         [key appendFormat:@"%02x", digest[index]];
     }
-    if (thumbnail.length) {
-        CC_SHA256(thumbnail.bytes, (CC_LONG)thumbnail.length, digest);
+    NSArray<NSString *> *sortedCompanions = [companionData.allKeys
+        sortedArrayUsingSelector:@selector(compare:)];
+    if (sortedCompanions.count) {
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        for (NSString *relPath in sortedCompanions) {
+            NSData *relBytes = [relPath dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *imgBytes = companionData[relPath];
+            CC_SHA256_Update(&ctx, relBytes.bytes, (CC_LONG)relBytes.length);
+            CC_SHA256_Update(&ctx, "\0", 1);
+            CC_SHA256_Update(&ctx, imgBytes.bytes, (CC_LONG)imgBytes.length);
+        }
+        CC_SHA256_Final(digest, &ctx);
         for (NSUInteger index = 0; index < 8; index++) {
             [key appendFormat:@"%02x", digest[index]];
         }
     }
     NSURL *directory = [serveRoot URLByAppendingPathComponent:key isDirectory:YES];
-    if (thumbnail.length) {
-        NSURL *imageURL = [directory URLByAppendingPathComponent:thumbnailPath];
-        AMCloudPluginsWriteServingFile(thumbnail, imageURL);
+    NSString *directoryPrefix = [directory.URLByStandardizingPath.path
+        stringByAppendingString:@"/"];
+    for (NSString *relPath in sortedCompanions) {
+        NSURL *imageURL = [[directory URLByAppendingPathComponent:relPath]
+            URLByStandardizingPath];
+        if (!imageURL.path.length || ![imageURL.path hasPrefix:directoryPrefix]) continue;
+        if (AMCloudPluginsWriteServingFile(companionData[relPath], imageURL)) {
+            AMCloudPluginsRecordServedFile(imageURL, companionSources[relPath]);
+        }
     }
     NSURL *destination = [directory URLByAppendingPathComponent:cloudURL.lastPathComponent];
-    return AMCloudPluginsWriteServingFile(plain, destination) ? destination : nil;
+    if (!AMCloudPluginsWriteServingFile(plain, destination)) return nil;
+    AMCloudPluginsRecordServedFile(destination, cloudURL);
+    return destination;
 }
 
 static void AMCloudPluginsWipeServingCache(void) {
-    NSURL *serveRoot = [NSFileManager.defaultManager
-        URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    serveRoot = [serveRoot URLByAppendingPathComponent:@"AMCloudPluginsServe"
-                                           isDirectory:YES];
-    [NSFileManager.defaultManager removeItemAtURL:serveRoot error:nil];
+    @synchronized (AMCloudPluginsServeLock()) {
+        AMCloudServingCacheWiped = YES;
+        NSURL *serveRoot = AMCloudPluginsServeRootURL();
+        [NSFileManager.defaultManager removeItemAtURL:serveRoot error:nil];
+    }
+}
+
+static void AMCloudPluginsRestoreServingCacheIfNeeded(void) {
+    if (!AMCloudPluginsIsAuthorizedForServing()) return;
+    @synchronized (AMCloudPluginsServeLock()) {
+        if (!AMCloudPluginsIsAuthorizedForServing()) return;
+        NSMutableDictionary<NSString *, NSURL *> *registry = AMCloudPluginsServedRegistry();
+        if (!registry.count) {
+            AMCloudServingCacheWiped = NO;
+            return;
+        }
+        NSURL *serveRoot = AMCloudPluginsServeRootURL();
+        NSNumber *rootIsDir = nil;
+        BOOL rootExists = serveRoot &&
+            [serveRoot getResourceValue:&rootIsDir forKey:NSURLIsDirectoryKey error:nil] &&
+            rootIsDir.boolValue;
+        if (!AMCloudServingCacheWiped && rootExists) {
+            NSString *sampleDest = registry.allKeys.firstObject;
+            NSURL *sampleURL = sampleDest.length ? [NSURL fileURLWithPath:sampleDest] : nil;
+            NSNumber *sampleIsFile = nil;
+            if (sampleURL &&
+                [sampleURL getResourceValue:&sampleIsFile forKey:NSURLIsRegularFileKey error:nil] &&
+                sampleIsFile.boolValue) {
+                return;
+            }
+        }
+        NSDictionary<NSString *, NSURL *> *snapshot = [registry copy];
+        NSArray<NSString *> *destinations = snapshot.allKeys;
+        if (destinations.count > 8) {
+            dispatch_apply(destinations.count,
+                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                           ^(size_t index) {
+                @autoreleasepool {
+                    if (!AMCloudPluginsIsAuthorizedForServing()) return;
+                    NSString *destPath = destinations[index];
+                    NSURL *sourceURL = snapshot[destPath];
+                    NSData *plain = AMCloudPluginsReadContentData(sourceURL);
+                    if (!plain.length) return;
+                    AMCloudPluginsWriteServingFile(plain, [NSURL fileURLWithPath:destPath]);
+                }
+            });
+        } else {
+            for (NSString *destPath in destinations) {
+                if (!AMCloudPluginsIsAuthorizedForServing()) break;
+                NSURL *sourceURL = snapshot[destPath];
+                NSData *plain = AMCloudPluginsReadContentData(sourceURL);
+                if (!plain.length) continue;
+                AMCloudPluginsWriteServingFile(plain, [NSURL fileURLWithPath:destPath]);
+            }
+        }
+        if (AMCloudPluginsIsAuthorizedForServing()) {
+            AMCloudServingCacheWiped = NO;
+        } else {
+            AMCloudServingCacheWiped = YES;
+            [NSFileManager.defaultManager removeItemAtURL:serveRoot error:nil];
+        }
+    }
 }
 
 static void AMCloudPluginsExcludeFromBackup(NSURL *URL) {
@@ -1492,6 +1707,9 @@ static void AMCloudPluginsSetActiveState(NSDictionary<NSString *, id> *state,
         AMCloudActiveState = [state copy];
         AMCloudActiveEffectsURL = effectsURL;
         AMCloudActiveAuthorizationGeneration = authorizationGeneration;
+    }
+    if (state) {
+        AMCloudPluginsRestoreServingCacheIfNeeded();
     }
 }
 
@@ -2524,10 +2742,13 @@ static IMP AMCloudPluginsInstallHook(Class bundleClass, SEL selector, IMP hook) 
 void AMCloudPluginsInstallBundleHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 解密临时副本的生命周期：退后台/锁屏/终止即整目录清除，
-        // 静态落盘永远是密文。
+        // 解密临时副本的生命周期：退后台/锁屏/终止即整目录清除，静态落盘永远是密文；
+        // 回到前台/恢复激活时自动按已交付原路径还原，确保 AM 内存里已缓存的缩略图路径不断链。
         void (^wipe)(NSNotification *) = ^(__unused NSNotification *note) {
             AMCloudPluginsWipeServingCache();
+        };
+        void (^restore)(NSNotification *) = ^(__unused NSNotification *note) {
+            AMCloudPluginsRestoreServingCacheIfNeeded();
         };
         [NSNotificationCenter.defaultCenter
             addObserverForName:UIApplicationDidEnterBackgroundNotification
@@ -2535,6 +2756,12 @@ void AMCloudPluginsInstallBundleHooks(void) {
         [NSNotificationCenter.defaultCenter
             addObserverForName:UIApplicationWillTerminateNotification
                         object:nil queue:nil usingBlock:wipe];
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationWillEnterForegroundNotification
+                        object:nil queue:nil usingBlock:restore];
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil queue:nil usingBlock:restore];
         Class bundleClass = object_getClass(NSBundle.mainBundle);
         AMCloudOriginalBundleURLs = (AMCloudBundleURLsIMP)AMCloudPluginsInstallHook(
             bundleClass, @selector(URLsForResourcesWithExtension:subdirectory:),
@@ -2744,6 +2971,7 @@ BOOL AMCloudPluginsRemoveAllIf(BOOL (^validator)(void)) {
         if (validator && !validator()) return;
         NSFileManager *manager = NSFileManager.defaultManager;
         NSURL *rootURL = AMCloudPluginsRootURL();
+        AMCloudPluginsClearServedRegistry();
         AMCloudPluginsSetActiveState(nil, nil, 0);
         BOOL stateInvalidated = AMCloudPluginsInvalidatePersistedState(manager);
         BOOL revocationMarked = stateInvalidated || AMCloudPluginsPersistRevocationMarker(manager);
