@@ -168,12 +168,17 @@ int main(int argc, const char *argv[]) {
         assert(AMProjZIPWriteProjectArchive(archiveURL, outXMLData, resources, &zipMetrics, &err));
         assert([zipMetrics[@"crc_verified"] boolValue]);
         assert([zipMetrics[@"manifest_verified"] boolValue]);
-        assert([zipMetrics[@"resource_count"] unsignedIntegerValue] == 4);
+        assert([zipMetrics[@"entry_count"] unsignedIntegerValue] == 6);
+        assert([zipMetrics[@"xml_count"] unsignedIntegerValue] == 1);
+        assert([zipMetrics[@"manifest_count"] unsignedIntegerValue] == 1);
 
         NSURL *workDir = [home URLByAppendingPathComponent:@"import_verify" isDirectory:YES];
         NSURL *nativeXML = nil;
         NSDictionary *prepMetrics = nil;
         assert(AMProjPrepareNativeImport(archiveURL, workDir, &nativeXML, &prepMetrics, &err));
+        assert([prepMetrics[@"resource_count"] unsignedIntegerValue] == 4);
+        assert([prepMetrics[@"manifest_verified"] boolValue]);
+        assert([prepMetrics[@"manifest_verified_resource_count"] unsignedIntegerValue] == 4);
         assert([prepMetrics[@"missing_reference_count"] unsignedIntegerValue] == 0);
         assert([prepMetrics[@"missing_media_signature_count"] unsignedIntegerValue] == 0);
         assert([prepMetrics[@"rewritten_media_signature_count"] unsignedIntegerValue] == 0);
