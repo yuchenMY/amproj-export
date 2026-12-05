@@ -138,6 +138,7 @@ static NSURL *AMCloudActiveEffectsURL = nil;
 static NSDictionary<NSString *, id> *AMCloudActiveState = nil;
 static uint64_t AMCloudAuthorizationGeneration = 0;
 static uint64_t AMCloudActiveAuthorizationGeneration = 0;
+static CFAbsoluteTime AMCloudAuthorizationExpiry = 0;
 static void *AMCloudPluginsMutationQueueKey = &AMCloudPluginsMutationQueueKey;
 static BOOL AMCloudServingCacheWiped = NO;
 
@@ -914,9 +915,16 @@ static void AMCloudPluginsClearServedRegistry(void) {
 
 static BOOL AMCloudPluginsIsAuthorizedForServing(void) {
     @synchronized (NSBundle.class) {
-        return AMCloudActiveState != nil &&
-            AMCloudActiveAuthorizationGeneration != 0 &&
-            AMCloudActiveAuthorizationGeneration == AMCloudAuthorizationGeneration;
+        if (AMCloudActiveState == nil ||
+            AMCloudActiveAuthorizationGeneration == 0 ||
+            AMCloudActiveAuthorizationGeneration != AMCloudAuthorizationGeneration) {
+            return NO;
+        }
+        if (AMCloudAuthorizationExpiry > 0 &&
+            CFAbsoluteTimeGetCurrent() >= AMCloudAuthorizationExpiry) {
+            return NO;
+        }
+        return YES;
     }
 }
 
@@ -1719,6 +1727,15 @@ void AMCloudPluginsSetAuthorizationGeneration(uint64_t generation) {
             AMCloudPluginsClearRuntimeCaches();
         }
         AMCloudAuthorizationGeneration = generation;
+    }
+}
+
+void AMCloudPluginsSetAuthorizationExpiry(CFAbsoluteTime expiry) {
+    @synchronized (NSBundle.class) {
+        if (AMCloudAuthorizationExpiry != expiry) {
+            AMCloudPluginsClearRuntimeCaches();
+        }
+        AMCloudAuthorizationExpiry = expiry;
     }
 }
 
@@ -2795,7 +2812,10 @@ BOOL AMCloudPluginsActivateInstalledRelease(NSString *releaseID, NSString *sha25
 
 NSDictionary<NSString *, id> *AMCloudPluginsCurrentState(void) {
     @synchronized (NSBundle.class) {
-        if (AMCloudActiveAuthorizationGeneration != AMCloudAuthorizationGeneration) return nil;
+        if (AMCloudActiveAuthorizationGeneration == 0 ||
+            AMCloudActiveAuthorizationGeneration != AMCloudAuthorizationGeneration) return nil;
+        if (AMCloudAuthorizationExpiry > 0 &&
+            CFAbsoluteTimeGetCurrent() >= AMCloudAuthorizationExpiry) return nil;
         return [AMCloudActiveState copy];
     }
 }

@@ -3337,6 +3337,30 @@ static void hooked_AVRequest_finishCancel(id self, SEL _cmd) {
     if (orig_AVRequest_finishCancel) orig_AVRequest_finishCancel(self, _cmd);
 }
 
+// 仅对 Build 865 二进制已证实的瞬时 GPU/缓冲池资源压力错误放行有界恢复：
+// - AlightMotion.AMCompositorError (0x2c2321c / 0x2cda2f4):
+//   0=noPixelBuffer, 3=noOutputTex, 5=noCommandBuffer, 6=noBlitEncoder 为明确瞬时资源错误；
+//   8=renderFail 由 [renderContext newPixelBuffer]==NULL (0x1f464c) 与效果渲染异常 (0x1f4d3c) 共用，
+//   仅在当场探测 [rc newPixelBuffer]==NULL 证实确实发生缓冲池枯竭时才视为瞬时错误；
+//   1=noTrackPixelBuffer, 2=noTrackId, 4=noInputTex, 7=badInstructionType 及其他所有 domain 一律原样透传。
+static BOOL AMEditorPerfIsRecoverableTransientError(NSError * _Nullable error, BOOL *requiresPoolProbeOut) {
+    if (requiresPoolProbeOut) *requiresPoolProbeOut = NO;
+    if (!error) return NO;
+    NSString *dom = error.domain;
+    if (![dom isKindOfClass:NSString.class] || ![dom isEqualToString:@"AlightMotion.AMCompositorError"]) {
+        return NO;
+    }
+    NSInteger code = error.code;
+    if (code == 0 || code == 3 || code == 5 || code == 6) {
+        return YES;
+    }
+    if (code == 8) {
+        if (requiresPoolProbeOut) *requiresPoolProbeOut = YES;
+        return YES;
+    }
+    return NO;
+}
+
 static void hooked_AVRequest_finishError(id self, SEL _cmd, NSError *error) {
     AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)self;
     AMPreviewRequestTag *tag = objc_getAssociatedObject(req, kAMRequestTagAssocKey);
@@ -3345,7 +3369,19 @@ static void hooked_AVRequest_finishError(id self, SEL _cmd, NSError *error) {
 
     AMEditorPerfCleanupRequest(req, NULL);
 
-    // 5 重严格预览隔离：导出 / highQualityRendering / 非预览模式 / 后台 / 非活跃工程 100% 原生透传报错！
+    os_unfair_lock_lock(&gLiveStateLock);
+    BOOL wantsPlaying = gUserWantsPlaying;
+    uint64_t activeSid = gActiveProjectSessionID;
+    uint64_t boundSid = gLiveBoundSessionID;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t curSid = gProjectSessionID;
+    uint64_t curGen = gCacheGenerationLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t curFg = atomic_load(&gAppForegroundEpoch);
+
+    // 严格预览隔离 + 必须处于真实播放意图（暂停/拖动帧一律保留原生报错）+ 必须匹配当前活跃会话与缓存代次！
     BOOL isLivePreview = (tag != nil) &&
                          !tag.isPreRender &&
                          atomic_load(&gEditorActive) &&
@@ -3354,31 +3390,61 @@ static void hooked_AVRequest_finishError(id self, SEL _cmd, NSError *error) {
                          (rc != nil) &&
                          !rc.highQualityRendering &&
                          AMEditorPerfInstructionIsPreviewMode(instr);
+    BOOL matchesCurrentSession = isLivePreview &&
+                                 (curSid != 0) &&
+                                 (curSid == activeSid) &&
+                                 (curSid == boundSid) &&
+                                 (tag.sessionID == curSid) &&
+                                 (tag.generation == curGen) &&
+                                 (tag.foregroundEpoch == curFg);
+    BOOL activePlaybackIntent = wantsPlaying && !atomic_load(&gInteracting);
+
+    BOOL requiresPoolProbe = NO;
+    BOOL transientWhitelisted = matchesCurrentSession &&
+                                activePlaybackIntent &&
+                                AMEditorPerfIsRecoverableTransientError(error, &requiresPoolProbe);
+
+    if (transientWhitelisted && requiresPoolProbe) {
+        // 对 AMCompositorError:8 (renderFail) 当场探测缓冲池是否确实枯竭：
+        // 若 [rc newPixelBuffer] 成功分配，说明池健康、错误来自真实素材/效果失败，立即释放并原样透传原生报错！
+        CVPixelBufferRef poolProbe = [rc newPixelBuffer];
+        if (poolProbe != NULL) {
+            CVPixelBufferRelease(poolProbe);
+            transientWhitelisted = NO;
+        }
+    }
+
     if (isLivePreview) {
-        int32_t consec = atomic_fetch_add(&gConsecutivePreviewFrameErrors, 1) + 1;
+        int32_t consec = transientWhitelisted
+            ? (atomic_fetch_add(&gConsecutivePreviewFrameErrors, 1) + 1)
+            : 0;
         AMEditorPerfTraceEvent(@"render.error",
-                               [NSString stringWithFormat:@"dom=%@ code=%ld f=%lld consec=%d",
+                               [NSString stringWithFormat:@"dom=%@ code=%ld f=%lld play=%d rec=%d consec=%d",
                                 error.domain ?: @"?", (long)error.code,
-                                (long long)tag.frameIndex, consec]);
-        if (consec < 5) {
-            // 瞬时单帧失败（如 CVPixelBufferPool 瞬时满载报 Error 8）不让 AVPlayer 暴毙停播：
-            // 优先用同会话同 generation 临近缓存帧补帧，无法分配缓冲则 cancel 跳过该帧继续连播。
+                                (long long)tag.frameIndex,
+                                activePlaybackIntent ? 1 : 0,
+                                transientWhitelisted ? 1 : 0,
+                                consec]);
+        if (transientWhitelisted && consec < 3) {
+            // 仅对当前会话/代次播放期已证实的瞬时资源错误做有界（最多连续 2 帧）恢复，第 3 帧起原样透传。
             atomic_fetch_add(&gStatErrorRecovered, 1);
-            AMCachedPreviewFrame *fallback = AMEditorPerfLookupFrameFiltered(tag.sessionID, tag.frameIndex, 6, YES);
-            if (fallback && fallback.generation == atomic_load(&gCacheGenerationFast)) {
-                CVPixelBufferRef outBuf = [rc newPixelBuffer];
-                if (outBuf) {
-                    BOOL decoded = AMEditorPerfDecodeFrameIntoPixelBuffer(fallback, outBuf);
-                    if (decoded) {
-                        if (orig_AVRequest_finishFrame) {
-                            orig_AVRequest_finishFrame(self, @selector(finishWithComposedVideoFrame:), outBuf);
-                        } else {
-                            [req finishWithComposedVideoFrame:outBuf];
+            if (!requiresPoolProbe && error.code != 0) {
+                AMCachedPreviewFrame *fallback = AMEditorPerfLookupFrameFiltered(tag.sessionID, tag.frameIndex, 4, YES);
+                if (fallback && fallback.generation == curGen && atomic_load(&gCacheGenerationFast) == curGen) {
+                    CVPixelBufferRef outBuf = [rc newPixelBuffer];
+                    if (outBuf) {
+                        BOOL decoded = AMEditorPerfDecodeFrameIntoPixelBuffer(fallback, outBuf);
+                        if (decoded) {
+                            if (orig_AVRequest_finishFrame) {
+                                orig_AVRequest_finishFrame(self, @selector(finishWithComposedVideoFrame:), outBuf);
+                            } else {
+                                [req finishWithComposedVideoFrame:outBuf];
+                            }
+                            CVPixelBufferRelease(outBuf);
+                            return;
                         }
                         CVPixelBufferRelease(outBuf);
-                        return;
                     }
-                    CVPixelBufferRelease(outBuf);
                 }
             }
             if (orig_AVRequest_finishCancel) {

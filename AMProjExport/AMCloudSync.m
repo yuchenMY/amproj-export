@@ -407,14 +407,15 @@ static CFAbsoluteTime AMCloudAuthzHeartbeatRead(void) {
 }
 
 static void AMCloudAuthzHeartbeatRefresh(void) {
-    NSString *value = [NSString stringWithFormat:@"%.3f",
-        CFAbsoluteTimeGetCurrent()];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSString *value = [NSString stringWithFormat:@"%.3f", now];
     NSURL *url = AMCloudAuthzHeartbeatURL();
     [NSFileManager.defaultManager
         createDirectoryAtURL:url.URLByDeletingLastPathComponent
         withIntermediateDirectories:YES attributes:nil error:nil];
     [value writeToFile:url.path atomically:YES
         encoding:NSUTF8StringEncoding error:nil];
+    AMCloudPluginsSetAuthorizationExpiry(now + AMCloudAuthzHeartbeatTTL);
 }
 
 static BOOL AMCloudAuthzHeartbeatFresh(void) {
@@ -426,6 +427,7 @@ static BOOL AMCloudAuthzHeartbeatFresh(void) {
 // 锁：授权代数归零 → 插件的代数校验全部失败，特效立即不可用。不销毁已装
 // 状态，续期成功后按原代数恢复。
 static void AMCloudLapsePluginAuthorization(void) {
+    AMCloudPluginsSetAuthorizationExpiry(0);
     AMCloudPluginsSetAuthorizationGeneration(0);
 }
 
@@ -435,23 +437,48 @@ static void AMCloudRestorePluginAuthorization(void) {
     uint64_t generation = 0;
     AMCloudReadAuthContext(&token, &generation, &key);
     if (!token.length) return;
+    CFAbsoluteTime beat = AMCloudAuthzHeartbeatRead();
+    if (beat > 0) {
+        AMCloudPluginsSetAuthorizationExpiry(beat + AMCloudAuthzHeartbeatTTL);
+    }
     AMCloudPluginsSetAuthorizationGeneration(generation);
-    AMCloudPluginsRestoreInstalledReleaseForAuthorization(key, generation);
+    if (!AMEditorPerformanceIsEditorActive() || !AMCloudPluginsCurrentState()) {
+        AMCloudPluginsRestoreInstalledReleaseForAuthorization(key, generation);
+    }
 }
 
-// 心跳执法：启动/回前台调用。过期先锁再静默续期，成功自动恢复。
+// 心跳执法：启动/回前台/定时调用。过期先锁再静默续期，成功自动恢复；
+// 编辑器活跃且插件已在内存激活时，跳过主线程同步磁盘恢复，但仍保留过期断权与静默撤权核验。
 static void AMCloudEnforceAuthzHeartbeat(BOOL allowRemoteRefresh) {
     NSString *token = nil;
     uint64_t generation = 0;
     NSString *key = nil;
     AMCloudReadAuthContext(&token, &generation, &key);
     if (!token.length) return;
-    if (AMCloudAuthzHeartbeatFresh()) {
-        AMCloudPluginsRestoreInstalledReleaseForAuthorization(key, generation);
+    CFAbsoluteTime beat = AMCloudAuthzHeartbeatRead();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (beat > 0 && (now - beat) < AMCloudAuthzHeartbeatTTL) {
+        AMCloudPluginsSetAuthorizationExpiry(beat + AMCloudAuthzHeartbeatTTL);
+        if (!AMEditorPerformanceIsEditorActive() || !AMCloudPluginsCurrentState()) {
+            AMCloudPluginsRestoreInstalledReleaseForAuthorization(key, generation);
+        }
+        if (allowRemoteRefresh) AMCloudQuietReauthAttempt();
         return;
     }
     AMCloudLapsePluginAuthorization();
     if (allowRemoteRefresh) AMCloudQuietReauthAttempt();
+}
+
+static void AMCloudEnforceForegroundAuthzHeartbeat(void) {
+    static CFAbsoluteTime lastHeartbeatEnforce = 0;
+    CFAbsoluteTime enforceNow = CFAbsoluteTimeGetCurrent();
+    BOOL expired = !AMCloudAuthzHeartbeatFresh();
+    // 心跳已过期时绝不受 300s 节流延迟，立即断权并触发静默续期；
+    // 心跳有效时按 300s 周期执行轻量远端续权/撤权核验。
+    if (expired || (enforceNow - lastHeartbeatEnforce) > 300.0) {
+        lastHeartbeatEnforce = enforceNow;
+        AMCloudEnforceAuthzHeartbeat(YES);
+    }
 }
 
 static BOOL AMCloudWriteTokenUnlocked(NSString *token);
@@ -1793,7 +1820,8 @@ extern BOOL AMProjStartSelfCloudUploadWithMedia(BOOL includeMedia);
                     token:(NSString *)token
   authorizationGeneration:(uint64_t)authorizationGeneration
          authorizationKey:(NSString *)authorizationKey
-              operationID:(NSString *)operationID;
+              operationID:(NSString *)operationID
+      deferHeavyResources:(BOOL)deferHeavyResources;
 - (void)downloadPluginCatalogItems:(NSArray<NSDictionary *> *)plugins
                              index:(NSUInteger)index
                              token:(NSString *)token
@@ -2709,8 +2737,11 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
     (void)notification;
+    // 无论编辑器是否活跃，回前台必须执行轻量心跳/过期断权与静默撤权核验；
+    // 编辑器活跃期仅推迟首页云端 UI 挂载、类表扫描、头像解码和重资源下载，绝不跳过安全执法。
+    AMCloudEnforceForegroundAuthzHeartbeat();
     if (AMEditorPerformanceIsEditorActive()) {
-        // 编辑器活跃期切回前台（如下拉控制中心/录屏）不执行首页云端挂载与类表扫描，杜绝 1 秒卡死。
+        [self syncPluginsNow:@"did_become_active_editor_authz"];
         return;
     }
 #if AMPROJ_BETA_DIAGNOSTICS
@@ -2724,12 +2755,6 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
     [self showPluginDownloadNoticeIfPossible];
     [self syncPluginsNow:@"did_become_active"];
 	[self refreshAccountAvatar];
-    static CFAbsoluteTime lastHeartbeatEnforce = 0;
-    CFAbsoluteTime enforceNow = CFAbsoluteTimeGetCurrent();
-    if (enforceNow - lastHeartbeatEnforce > 300.0) {
-        lastHeartbeatEnforce = enforceNow;
-        AMCloudEnforceAuthzHeartbeat(YES);
-    }
 }
 
 - (void)pluginTokenChanged:(NSNotification *)notification {
@@ -2922,14 +2947,18 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
     if (!AMDeviceAuthorizationIsAuthorized()) {
         return;
     }
-    // 编辑器大工程活跃期推迟每 60 秒一次的后台定时同步，避免与实时播放/拖动抢占主线程与 I/O；
-    // 启动首刷、登录同步、回前台复权和手动刷新不受影响。
-    if ([reason isEqualToString:@"foreground_timer"] && AMEditorPerformanceIsEditorActive()) {
-        return;
+    // 编辑器活跃期保留轻量心跳/撤权与异步 manifest 状态检查（管理员停权立刻生效），
+    // 仅推迟重资源下载、下载浮窗 UI 与非必要的重型目录安装，避免拖慢实时播放/拖动。
+    BOOL lightweightEditorAuthz = AMEditorPerformanceIsEditorActive() &&
+        ([reason isEqualToString:@"foreground_timer"] ||
+         [reason isEqualToString:@"did_become_active_editor_authz"]);
+    if ([reason isEqualToString:@"foreground_timer"] ||
+        [reason isEqualToString:@"did_become_active_editor_authz"]) {
+        AMCloudEnforceForegroundAuthzHeartbeat();
     }
     // 每轮同步（含回前台）都补一次下载提示：启动早期没有窗口时提示建不
-    // 出来，回前台必须能接着显示。
-    if (self.pluginDownloadNoticeBusy && !self.pluginDownloadOverlay) {
+    // 出来，回前台必须能接着显示（编辑器轻量化检查模式不弹浮窗）。
+    if (!lightweightEditorAuthz && self.pluginDownloadNoticeBusy && !self.pluginDownloadOverlay) {
         [self showPluginDownloadNoticeIfPossible];
     }
     NSString *token = nil;
@@ -2979,6 +3008,11 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
             return;
         }
         BOOL enabled = [manifest[@"enabled"] boolValue];
+        if (enabled && lightweightEditorAuthz && !AMCloudAuthzHeartbeatFresh()) {
+            // 心跳已过期且静默续期尚未成功前，保持已断权状态且不误废本地缓存目录。
+            [self finishPluginSyncAllowingPending:NO];
+            return;
+        }
         NSNumber *protocolVersion = [manifest[@"protocolVersion"] isKindOfClass:NSNumber.class]
             ? manifest[@"protocolVersion"] : nil;
         NSArray<NSDictionary *> *plugins = [manifest[@"plugins"] isKindOfClass:NSArray.class]
@@ -2988,7 +3022,8 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
                 ? manifest[@"catalogRevision"] : @0;
             [self syncPluginCatalog:plugins revision:revision token:token
               authorizationGeneration:authorizationGeneration
-                     authorizationKey:authorizationKey operationID:operationID];
+                     authorizationKey:authorizationKey operationID:operationID
+                  deferHeavyResources:lightweightEditorAuthz];
             return;
         }
         NSDictionary *release = [manifest[@"release"] isKindOfClass:NSDictionary.class]
@@ -3029,6 +3064,14 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
                 @"effect_count": state[@"effect_count"] ?: @0
             });
             [self finishPluginSyncAllowingPending:YES];
+            return;
+        }
+        if (lightweightEditorAuthz && AMEditorPerformanceIsEditorActive()) {
+            AMCloudDiagnostic(@"cloud.plugins.deferred_in_editor", @{
+                @"release_id": releaseID ?: @"",
+                @"reason": reason ?: @"unknown"
+            });
+            [self finishPluginSyncAllowingPending:NO];
             return;
         }
         [self beginPluginDownloadNoticeForRelease:release operationID:operationID
@@ -3171,7 +3214,8 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
                      token:(NSString *)token
    authorizationGeneration:(uint64_t)authorizationGeneration
           authorizationKey:(NSString *)authorizationKey
-               operationID:(NSString *)operationID {
+               operationID:(NSString *)operationID
+       deferHeavyResources:(BOOL)deferHeavyResources {
     // Historical official mirrors are excluded only when the backend marks
     // them explicitly. This preserves all unmarked custom com.autfeng items.
     NSMutableArray<NSDictionary *> *visiblePlugins =
@@ -3279,6 +3323,15 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
         return;
     }
     if (pending.count > 0) {
+        if (deferHeavyResources && AMEditorPerformanceIsEditorActive()) {
+            // 权限仍然有效，但新插件下载与浮窗安装属于重资源操作，推迟到退出编辑器后再执行，不抢占播放资源。
+            AMCloudDiagnostic(@"cloud.plugins.deferred_in_editor", @{
+                @"pending_count": @(pending.count),
+                @"catalog_revision": revision ?: @0
+            });
+            [self finishPluginSyncAllowingPending:NO];
+            return;
+        }
         long long totalBytes = 0;
         BOOL requiresRestart = NO;
         for (NSDictionary *plugin in pending) {
@@ -3347,7 +3400,8 @@ static void AMCloudHideWindowOverlayIfNeeded(void) {
                                     });
                                     [self syncPluginCatalog:plugins revision:revision token:token
                                         authorizationGeneration:authorizationGeneration
-                                        authorizationKey:authorizationKey operationID:operationID];
+                                        authorizationKey:authorizationKey operationID:operationID
+                                             deferHeavyResources:deferHeavyResources];
                                     return;
                                 }
                                 AMCloudDiagnostic(@"cloud.plugins.catalog_repair_failed", @{

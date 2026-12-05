@@ -590,6 +590,7 @@ extern NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification;
 @property (nonatomic, readonly) CGSize size;
 @property (nonatomic, assign) float renderScale;
 @property (nonatomic, assign) BOOL highQualityRendering;
+@property (nonatomic, assign) BOOL mockFailNewPixelBuffer;
 @property (nonatomic, strong) AVVideoComposition *videoComposition;
 - (nullable CVPixelBufferRef)newPixelBuffer CF_RETURNS_RETAINED;
 @end
@@ -674,6 +675,7 @@ NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPla
 
 @implementation AVVideoCompositionRenderContext
 - (CVPixelBufferRef)newPixelBuffer {
+    if (_mockFailNewPixelBuffer) return NULL;
     CVPixelBufferRef pb = NULL;
     CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, NULL, &pb);
     return pb;
@@ -1928,7 +1930,9 @@ static void test_v10_zero_pixelbuffer_pool_retention(void) {
     printf("PASS [V10-POOL-ZERO-HOLD]: Zero cross-thread CVPixelBuffer retention verified under suspended encode queue\n");
 }
 
-// [V10-ERR-RECOVERY]: Preview finishWithError recovers (cache fallback / cancel) capped at <5; Export 100% passthrough!
+// [V10-ERR-RECOVERY]: Strictly whitelist verified transient errors ONLY during active playback
+// in current session/generation (bounded <3); paused frames, non-transient errors, healthy-pool
+// renderFail, stale generations, and Export MUST 100% pass through to native finishWithError:!
 static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) {
     AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithError:),
                          (IMP)hooked_AVRequest_finishError, (IMP *)&orig_AVRequest_finishError);
@@ -1975,43 +1979,92 @@ static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) 
     AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
     rc.videoComposition = comp;
     rc.renderScale = 1.0f;
-    NSError *err8 = [NSError errorWithDomain:@"AMCompositor" code:8 userInfo:nil];
 
-    // 1) Error #1 on frame 51 -> nearby cached frame 50 available -> finishes with fallback frame, NOT error!
+    NSError *errMissingFile = [NSError errorWithDomain:NSCocoaErrorDomain code:260 userInfo:nil];
+    NSError *errAVF = [NSError errorWithDomain:@"AVFoundationErrorDomain" code:-11800 userInfo:nil];
+    NSError *errBadInstr = [NSError errorWithDomain:@"AlightMotion.AMCompositorError" code:7 userInfo:nil];
+    NSError *errNoTrackPB = [NSError errorWithDomain:@"AlightMotion.AMCompositorError" code:1 userInfo:nil];
+    NSError *errNoPixelBuf = [NSError errorWithDomain:@"AlightMotion.AMCompositorError" code:0 userInfo:nil];
+    NSError *errNoOutputTex = [NSError errorWithDomain:@"AlightMotion.AMCompositorError" code:3 userInfo:nil];
+    NSError *errRenderFail = [NSError errorWithDomain:@"AlightMotion.AMCompositorError" code:8 userInfo:nil];
+
+    // --- NEGATIVE 1: PAUSED (gUserWantsPlaying == NO) + Non-transient content/effect errors -> 1st error MUST pass through! ---
+    [player setRate:0.0f];
+    assert(gUserWantsPlaying == NO);
+    NSArray<NSError *> *pausedErrors = @[errMissingFile, errAVF, errBadInstr, errNoTrackPB, errNoPixelBuf, errNoOutputTex];
+    for (NSUInteger idx = 0; idx < pausedErrors.count; idx++) {
+        AuditTrackableRequest *pr = [[AuditTrackableRequest alloc] init];
+        pr.renderContext = rc;
+        pr.videoCompositionInstruction = instr;
+        pr.compositionTime = CMTimeMake(51 + (int64_t)idx, 30);
+        [compObj startVideoCompositionRequest:pr];
+        [pr finishWithError:pausedErrors[idx]];
+        assert(pr.finishErrorCalls == 1);
+        assert(pr.finishFrameCalls == 0);
+        assert(pr.cancelCalls == 0);
+    }
+    // Even paused + pool-starved AMCompositorError:8 MUST pass through (never swallow paused errors)!
+    rc.mockFailNewPixelBuffer = YES;
+    AuditTrackableRequest *pausedPoolErr = [[AuditTrackableRequest alloc] init];
+    pausedPoolErr.renderContext = rc;
+    pausedPoolErr.videoCompositionInstruction = instr;
+    pausedPoolErr.compositionTime = CMTimeMake(51, 30);
+    [compObj startVideoCompositionRequest:pausedPoolErr];
+    [pausedPoolErr finishWithError:errRenderFail];
+    assert(pausedPoolErr.finishErrorCalls == 1 && pausedPoolErr.cancelCalls == 0 && pausedPoolErr.finishFrameCalls == 0);
+    rc.mockFailNewPixelBuffer = NO;
+
+    // --- NEGATIVE 2: PLAYING + Non-transient errors (incl. healthy-pool renderFail=8) -> 1st error MUST pass through! ---
+    [player setRate:1.0f];
+    assert(gUserWantsPlaying == YES);
+    NSArray<NSError *> *nonTransientPlay = @[errMissingFile, errAVF, errBadInstr, errNoTrackPB, errRenderFail];
+    for (NSUInteger idx = 0; idx < nonTransientPlay.count; idx++) {
+        AuditTrackableRequest *nr = [[AuditTrackableRequest alloc] init];
+        nr.renderContext = rc; // healthy pool: newPixelBuffer != NULL -> renderFail=8 is content/effect failure!
+        nr.videoCompositionInstruction = instr;
+        nr.compositionTime = CMTimeMake(60 + (int64_t)idx, 30);
+        [compObj startVideoCompositionRequest:nr];
+        [nr finishWithError:nonTransientPlay[idx]];
+        assert(nr.finishErrorCalls == 1);
+        assert(nr.finishFrameCalls == 0);
+        assert(nr.cancelCalls == 0);
+    }
+
+    // --- POSITIVE 1: PLAYING + Verified transient AMCompositorError:3 (noOutputTex) with nearby cache -> fallback frame! ---
     AuditTrackableRequest *e1 = [[AuditTrackableRequest alloc] init];
     e1.renderContext = rc;
     e1.videoCompositionInstruction = instr;
     e1.compositionTime = CMTimeMake(51, 30);
     [compObj startVideoCompositionRequest:e1];
     uint64_t recBefore = atomic_load(&gStatErrorRecovered);
-    [e1 finishWithError:err8];
+    [e1 finishWithError:errNoOutputTex];
     assert(e1.finishFrameCalls == 1);
     assert(e1.finishErrorCalls == 0);
     assert(e1.cancelCalls == 0);
     assert(atomic_load(&gStatErrorRecovered) == recBefore + 1);
 
-    // 2) Errors #2, #3, #4 on distant frames (80, 81, 82, no nearby cache) -> finishCancelledRequest, NOT error!
-    for (int k = 0; k < 3; k++) {
-        AuditTrackableRequest *ek = [[AuditTrackableRequest alloc] init];
-        ek.renderContext = rc;
-        ek.videoCompositionInstruction = instr;
-        ek.compositionTime = CMTimeMake(80 + k, 30);
-        [compObj startVideoCompositionRequest:ek];
-        [ek finishWithError:err8];
-        assert(ek.cancelCalls == 1);
-        assert(ek.finishErrorCalls == 0);
-    }
+    // --- POSITIVE 2: PLAYING + Verified pool starvation (AMCompositorError:8 with pool==NULL & code 0) capped at <3 ---
+    rc.mockFailNewPixelBuffer = YES;
+    // Consec #2 (still <3) -> recovers via cancel
+    AuditTrackableRequest *e2 = [[AuditTrackableRequest alloc] init];
+    e2.renderContext = rc;
+    e2.videoCompositionInstruction = instr;
+    e2.compositionTime = CMTimeMake(80, 30);
+    [compObj startVideoCompositionRequest:e2];
+    [e2 finishWithError:errRenderFail];
+    assert(e2.cancelCalls == 1 && e2.finishErrorCalls == 0);
 
-    // 3) Error #5 (consecutive == 5) -> MUST pass through to orig finishWithError!
-    AuditTrackableRequest *e5 = [[AuditTrackableRequest alloc] init];
-    e5.renderContext = rc;
-    e5.videoCompositionInstruction = instr;
-    e5.compositionTime = CMTimeMake(85, 30);
-    [compObj startVideoCompositionRequest:e5];
-    [e5 finishWithError:err8];
-    assert(e5.finishErrorCalls == 1);
+    // Consec #3 (hits cap >=3) -> MUST pass through to orig finishWithError!
+    AuditTrackableRequest *e3 = [[AuditTrackableRequest alloc] init];
+    e3.renderContext = rc;
+    e3.videoCompositionInstruction = instr;
+    e3.compositionTime = CMTimeMake(81, 30);
+    [compObj startVideoCompositionRequest:e3];
+    [e3 finishWithError:errNoPixelBuf];
+    assert(e3.finishErrorCalls == 1 && e3.cancelCalls == 0);
+    rc.mockFailNewPixelBuffer = NO;
 
-    // 4) Normal completed frame resets consecutive counter -> next single error recovers again
+    // Normal completed frame resets consecutive error counter -> next transient error recovers again
     AuditTrackableRequest *okReq = [[AuditTrackableRequest alloc] init];
     okReq.renderContext = rc;
     okReq.videoCompositionInstruction = instr;
@@ -2021,16 +2074,27 @@ static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) 
     [okReq finishWithComposedVideoFrame:pb];
     assert(atomic_load(&gConsecutivePreviewFrameErrors) == 0);
 
+    rc.mockFailNewPixelBuffer = YES;
     AuditTrackableRequest *afterOkErr = [[AuditTrackableRequest alloc] init];
     afterOkErr.renderContext = rc;
     afterOkErr.videoCompositionInstruction = instr;
     afterOkErr.compositionTime = CMTimeMake(120, 30);
     [compObj startVideoCompositionRequest:afterOkErr];
-    [afterOkErr finishWithError:err8];
-    assert(afterOkErr.cancelCalls == 1);
-    assert(afterOkErr.finishErrorCalls == 0);
+    [afterOkErr finishWithError:errRenderFail];
+    assert(afterOkErr.cancelCalls == 1 && afterOkErr.finishErrorCalls == 0);
+    rc.mockFailNewPixelBuffer = NO;
 
-    // 5) Export isolation: highQualityRendering=YES, gExportActive=true, and renderMode=1 ALL pass through on 1st error!
+    // --- NEGATIVE 3: PLAYING + Stale generation -> MUST NOT recover, passes through! ---
+    AuditTrackableRequest *staleReq = [[AuditTrackableRequest alloc] init];
+    staleReq.renderContext = rc;
+    staleReq.videoCompositionInstruction = instr;
+    staleReq.compositionTime = CMTimeMake(130, 30);
+    [compObj startVideoCompositionRequest:staleReq];
+    AMEditorPerfInvalidateTimeRange(0.0, 10.0); // advances gCacheGenerationLocked!
+    [staleReq finishWithError:errNoPixelBuf];
+    assert(staleReq.finishErrorCalls == 1 && staleReq.cancelCalls == 0 && staleReq.finishFrameCalls == 0);
+
+    // --- EXPORT ISOLATION: highQualityRendering=YES, gExportActive=true, renderMode=1 ALL pass through on 1st error! ---
     atomic_store(&gConsecutivePreviewFrameErrors, 0);
     AVVideoCompositionRenderContext *rcHQ = [[AVVideoCompositionRenderContext alloc] init];
     rcHQ.videoComposition = comp;
@@ -2040,7 +2104,7 @@ static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) 
     exp1.videoCompositionInstruction = instr;
     exp1.compositionTime = CMTimeMake(10, 30);
     [compObj startVideoCompositionRequest:exp1];
-    [exp1 finishWithError:err8];
+    [exp1 finishWithError:errNoPixelBuf];
     assert(exp1.finishErrorCalls == 1 && exp1.cancelCalls == 0 && exp1.finishFrameCalls == 0);
 
     atomic_store(&gExportActive, true);
@@ -2049,7 +2113,7 @@ static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) 
     exp2.videoCompositionInstruction = instr;
     exp2.compositionTime = CMTimeMake(10, 30);
     [compObj startVideoCompositionRequest:exp2];
-    [exp2 finishWithError:err8];
+    [exp2 finishWithError:errNoPixelBuf];
     assert(exp2.finishErrorCalls == 1 && exp2.cancelCalls == 0 && exp2.finishFrameCalls == 0);
     atomic_store(&gExportActive, false);
 
@@ -2060,14 +2124,15 @@ static void test_v10_preview_finish_error_recovery_and_export_passthrough(void) 
     exp3.videoCompositionInstruction = exportInstr;
     exp3.compositionTime = CMTimeMake(10, 30);
     [compObj startVideoCompositionRequest:exp3];
-    [exp3 finishWithError:err8];
+    [exp3 finishWithError:errNoPixelBuf];
     assert(exp3.finishErrorCalls == 1 && exp3.cancelCalls == 0 && exp3.finishFrameCalls == 0);
 
+    [player setRate:0.0f];
     CVPixelBufferRelease(pb);
     vc.navigationController = nil;
     vc.isMovingFromParentViewController = YES;
     [vc viewDidDisappear:NO];
-    printf("PASS [V10-ERR-RECOVERY]: Preview single-frame error recovery capped (<5) & Export 100%% passthrough verified\n");
+    printf("PASS [V10-ERR-RECOVERY]: Paused/non-transient/healthy-pool/stale/Export 100%% passthrough & playing transient recovery capped (<3) verified\n");
 }
 
 // [V10-PLAY-ADAPT]: Adaptive playback scale uses zero-in-flight fence, enforces draft<HQ cache rules, restores 1.0 on pause & invalidates on edit

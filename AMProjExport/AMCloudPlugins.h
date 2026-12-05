@@ -13,6 +13,9 @@ FOUNDATION_EXPORT NSInteger const AMCloudPluginsCatalogProtocolVersion;
 /** 更新当前认证代次。代次不一致时，已安装资源会立即停止对 Bundle 可见。 */
 FOUNDATION_EXPORT void AMCloudPluginsSetAuthorizationGeneration(uint64_t generation);
 
+/** 更新当前授权心跳截止时间戳（CFAbsoluteTime）；超过该时间后供给检查立即拒绝服务。 */
+FOUNDATION_EXPORT void AMCloudPluginsSetAuthorizationExpiry(CFAbsoluteTime expiry);
+
 /**
  Restores the installed release only when its persisted authorization key
  matches the current Keychain token fingerprint and authorization generation.

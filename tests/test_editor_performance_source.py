@@ -81,8 +81,13 @@ class EditorPerformanceContractTests(unittest.TestCase):
         self.assertNotIn("CVPixelBufferRetain(", PERF_SRC)
         self.assertIn("gStatPoolFastCopy", PERF_SRC)
         self.assertIn("gConsecutivePreviewFrameErrors", PERF_SRC)
+        self.assertIn("AMEditorPerfIsRecoverableTransientError", PERF_SRC)
+        self.assertIn("AlightMotion.AMCompositorError", PERF_SRC)
+        self.assertIn("activePlaybackIntent", PERF_SRC)
         self.assertIn("QOS_CLASS_UTILITY", PERF_SRC)
-        self.assertIn('isEqualToString:@"foreground_timer"', CLOUD_SRC)
+        self.assertIn("AMCloudEnforceForegroundAuthzHeartbeat", CLOUD_SRC)
+        self.assertIn("did_become_active_editor_authz", CLOUD_SRC)
+        self.assertIn("deferHeavyResources", CLOUD_SRC)
 
     def test_home_ui_and_welcome_scan_yield_in_editor(self):
         self.assertIn("AMHomeUIWindowHasActiveEditor", HOME_SRC)

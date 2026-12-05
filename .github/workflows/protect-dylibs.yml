@@ -42,6 +42,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_import_failure_replay.py' -v
           python3 -m unittest discover -s tests -p 'test_crash_reporter_source.py' -v
           python3 -m unittest discover -s tests -p 'test_startup_paywall_skip.py' -v
+          python3 -m unittest discover -s tests -p 'test_editor_authz_enforcement.py' -v
       - name: Run Objective-C runtime behavior audit tests (GEMINI-AUDIT-01..08)
         run: python3 tests/run_objc_audit_behavior_tests.py
       - name: Build the unchanged baseline
