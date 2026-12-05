@@ -176,7 +176,17 @@ extern NSAttributedStringKey const NSParagraphStyleAttributeName;
 @property (nonatomic, assign) NSUInteger numberOfTouchesRequired;
 @end
 
+typedef NS_OPTIONS(NSUInteger, UISwipeGestureRecognizerDirection) {
+    UISwipeGestureRecognizerDirectionRight = 1 << 0,
+    UISwipeGestureRecognizerDirectionLeft = 1 << 1,
+    UISwipeGestureRecognizerDirectionUp = 1 << 2,
+    UISwipeGestureRecognizerDirectionDown = 1 << 3,
+};
+
 @interface UIPanGestureRecognizer : UIGestureRecognizer
+@end
+@interface UISwipeGestureRecognizer : UIGestureRecognizer
+@property (nonatomic, assign) UISwipeGestureRecognizerDirection direction;
 @end
 @interface UIPinchGestureRecognizer : UIGestureRecognizer
 @end
@@ -409,6 +419,7 @@ NSAttributedStringKey const NSParagraphStyleAttributeName = @"NSParagraphStyle";
 @end
 @implementation UITapGestureRecognizer @end
 @implementation UIPanGestureRecognizer @end
+@implementation UISwipeGestureRecognizer @end
 @implementation UIPinchGestureRecognizer @end
 @implementation UIRotationGestureRecognizer @end
 
