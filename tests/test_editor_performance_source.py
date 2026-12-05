@@ -119,6 +119,26 @@ class EditorPerformanceContractTests(unittest.TestCase):
         ):
             self.assertIn(token, PERF_SRC)
 
+    def test_v12_prerender_idle_wake_and_full_seek_trace_guards(self):
+        for token in (
+            "gPreRenderWaitingForIdle",
+            "gPreRenderWaitSessionID",
+            "gPreRenderWaitFgEpoch",
+            "gPreRenderWaitScheduleSeq",
+            "kAMPreRenderMaxWaitRetries",
+            "AMEditorPerfClearWaitingPreRenderLocked",
+            "AMEditorPerfConsumeWaitingPreRenderWakeLocked",
+            "AMEditorPerfDispatchPreRenderWakeTicket",
+            "pre.wait",
+            "pre.wake",
+            "hooked_AVPlayer_seek(",
+            "AMEditorPerfTraceLiveSeek",
+            "player.seek",
+            "perf.refresh_seek",
+            "item.set_comp",
+        ):
+            self.assertIn(token, PERF_SRC)
+
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
         self.assertIn("-framework Accelerate", MAKEFILE)

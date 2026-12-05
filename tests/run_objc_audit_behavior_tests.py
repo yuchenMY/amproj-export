@@ -578,6 +578,7 @@ extern NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification;
 - (void)pause;
 - (CMTime)currentTime;
 - (void)replaceCurrentItemWithPlayerItem:(nullable AVPlayerItem *)item;
+- (void)seekToTime:(CMTime)time;
 - (void)seekToTime:(CMTime)time completionHandler:(void (^ _Nullable)(BOOL finished))completionHandler;
 - (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)toleranceBefore toleranceAfter:(CMTime)toleranceAfter;
 - (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)toleranceBefore toleranceAfter:(CMTime)toleranceAfter completionHandler:(void (^ _Nullable)(BOOL finished))completionHandler;
@@ -678,6 +679,7 @@ NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPla
 - (void)pause { self.rate = 0.0f; }
 - (CMTime)currentTime { return CMTimeMake(90, 30); }
 - (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item { self.currentItem = item; }
+- (void)seekToTime:(CMTime)t { (void)t; }
 - (void)seekToTime:(CMTime)t completionHandler:(void (^)(BOOL))ch { (void)t; if (ch) ch(YES); }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta { (void)t;(void)tb;(void)ta; }
 - (void)seekToTime:(CMTime)t toleranceBefore:(CMTime)tb toleranceAfter:(CMTime)ta completionHandler:(void (^)(BOOL))ch { (void)t;(void)tb;(void)ta; if (ch) ch(YES); }
@@ -700,9 +702,20 @@ NSNotificationName const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPla
 - (void)finishWithError:(NSError *)e { (void)e; }
 @end
 
+static _Atomic int gAuditPreRenderGenInitCount = 0;
+static _Atomic int gAuditPreRenderCopyCallCount = 0;
+
 @implementation AVAssetImageGenerator
-- (instancetype)initWithAsset:(AVAsset *)a { (void)a; return [super init]; }
-- (CGImageRef)copyCGImageAtTime:(CMTime)t actualTime:(CMTime *)at error:(NSError **)e { (void)t;(void)at;(void)e; return NULL; }
+- (instancetype)initWithAsset:(AVAsset *)a {
+    (void)a;
+    atomic_fetch_add(&gAuditPreRenderGenInitCount, 1);
+    return [super init];
+}
+- (CGImageRef)copyCGImageAtTime:(CMTime)t actualTime:(CMTime *)at error:(NSError **)e {
+    (void)t; (void)at; (void)e;
+    atomic_fetch_add(&gAuditPreRenderCopyCallCount, 1);
+    return NULL;
+}
 - (void)cancelAllCGImageGeneration {}
 @end
 '''
@@ -2563,6 +2576,233 @@ static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
     printf("PASS [V11-BG-REBUILD-RESUME]: Seamless mid-playback updateComp resume, zero 0.00 seek, user/external/EOF/cap respected\n");
 }
 
+// [V12-PRERENDER-IDLE-WAKE]: Reproduces real production pause -> late in-flight frame (>220ms idle deadline) ->
+// idle wait registration -> single controlled wake on CleanupRequest & fence restore without busy loop/dup generator;
+// verifies play / background / project-switch / export / interaction during wait ALL cancel wake!
+static void test_v12_prerender_idle_wake_after_late_frame_and_cancellations(void) {
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(seekToTime:),
+                         (IMP)hooked_AVPlayer_seek, (IMP *)&orig_AVPlayer_seek);
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithComposedVideoFrame:),
+                         (IMP)hooked_AVRequest_finishFrame, (IMP *)&orig_AVRequest_finishFrame);
+    AMEditorPerfSafeHook(_TtC12AlightMotion12AMCompositor.class, @selector(startVideoCompositionRequest:),
+                         (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastInteractionAt = 0;
+    gLastExplicitEditAt = 0;
+    gAuditActiveGestureOverride = NULL;
+
+    _TtC12AlightMotion13ProjectEditVC *vc1 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    nav.viewControllers = @[vc1];
+    vc1.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview1 =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc1.view addSubview:preview1];
+
+    _TtC12AlightMotion17AMCompInstruction *instr1 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
+    comp1.renderSize = CGSizeMake(1080, 1920);
+    comp1.frameDuration = CMTimeMake(1, 30);
+    comp1.instructions = @[instr1];
+    AuditMockPlayerItem *item1 = [[AuditMockPlayerItem alloc] initWithAsset:
+        [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v12_idle1.mp4"] options:nil]];
+    item1.mockComp = comp1;
+    AuditMockPlayer *player1 = [[AuditMockPlayer alloc] init];
+    player1.mockCurrentSec = 2.00;
+    player1.mockItem = item1;
+    [preview1.playerLayer setPlayer:player1];
+    [vc1 viewWillAppear:NO];
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    compObj.asyncRenderBlock = nil; // keep request in-flight until we explicitly finish it!
+
+    CVPixelBufferRef pb = NULL;
+    CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, NULL, &pb);
+    assert(pb != NULL);
+
+    // Helper block to submit a real in-flight live preview request via production compositor hook
+    AuditTrackableRequest *(^submitInFlightFrame)(int64_t) = ^AuditTrackableRequest *(int64_t frameNo) {
+        AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+        rc.videoComposition = gDraftModeActive ? (gDraftVideoComp ?: gOrigVideoComp) : gOrigVideoComp;
+        rc.renderScale = gDraftModeActive ? gActiveScaledFactor : 1.0f;
+        rc.highQualityRendering = NO;
+        AuditTrackableRequest *req = [[AuditTrackableRequest alloc] init];
+        req.renderContext = rc;
+        req.videoCompositionInstruction = rc.videoComposition.instructions.firstObject ?: instr1;
+        req.compositionTime = CMTimeMake(frameNo, 30);
+        [compObj startVideoCompositionRequest:req];
+        return req;
+    };
+
+    // --- Positive A: Late in-flight frame finishes AFTER 220ms pause idle deadline -> wakes prerender once! ---
+    // Start playing, enter in-flight live render, then pause via production hook (schedules 220ms idle)
+    atomic_store(&gStatMetalRenderCount, 0);
+    atomic_store(&gStatMetalRenderTotalUS, 0);
+    [player1 setRate:1.0f];
+    AuditTrackableRequest *lateReqA = submitInFlightFrame(60);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gLiveRendersInFlightLocked == 1 && gInFlightOrigInstrRenders == 1);
+    uint64_t sid1 = gActiveProjectSessionID;
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    int initBase = atomic_load(&gAuditPreRenderGenInitCount);
+    int copyBase = atomic_load(&gAuditPreRenderCopyCallCount);
+    [player1 setRate:0.0f]; // production pause schedules 220ms idle timer
+
+    // Wait 300ms (> 220ms idle deadline) while last frame is STILL in flight
+    drainMainRunLoop(0.30);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBase); // did not start while busy
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    assert(gPreRenderWaitSessionID == sid1);
+    assert(gPreRenderWaitFgEpoch == atomic_load(&gAppForegroundEpoch));
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // Late frame finishes at 300ms via production finishWithComposedVideoFrame: -> CleanupRequest wakes prerender!
+    [lateReqA finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.20);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBase + 1); // exactly 1 generator, no dup!
+    assert(atomic_load(&gAuditPreRenderCopyCallCount) > copyBase);      // prerender actually ran!
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == NO);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    // Stay idle another 180ms: MUST NOT spawn a second generator (no busy loop!)
+    drainMainRunLoop(0.18);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBase + 1);
+
+    // --- Positive B: Paused from adaptive draft mode with late frame -> fence restore wakes prerender once! ---
+    AMEditorPerfClearCache(YES);
+    atomic_store(&gStatMetalRenderCount, 6);
+    atomic_store(&gStatMetalRenderTotalUS, 330000); // 55ms avg -> enters adaptive draft mode on play
+    [player1 setRate:1.0f];
+    assert(gDraftModeActive == YES);
+    AuditTrackableRequest *lateDraftReq = submitInFlightFrame(61);
+    int initBeforeB = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f]; // requests restore 1.0 + schedules 220ms idle
+    drainMainRunLoop(0.30);
+    assert(gDraftModeActive == YES); // still held by in-flight fence
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBeforeB);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+
+    [lateDraftReq finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.24);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(gDraftModeActive == NO);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initBeforeB + 1);
+
+    // --- Negative 1: User starts playing while waiting -> late frame finish MUST NOT start prerender! ---
+    AMEditorPerfCancelPreRender();
+    dispatch_sync(gPreRenderQueue, ^{});
+    atomic_store(&gStatMetalRenderCount, 0);
+    atomic_store(&gStatMetalRenderTotalUS, 0);
+    [player1 setRate:1.0f];
+    AuditTrackableRequest *lateNegPlay = submitInFlightFrame(62);
+    int initNeg1 = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    [player1 setRate:1.0f]; // play cancels wait!
+    [lateNegPlay finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.18);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNeg1);
+
+    // --- Negative 2: App enters background while waiting -> late frame finish MUST NOT start prerender! ---
+    AuditTrackableRequest *lateNegBg = submitInFlightFrame(63);
+    int initNeg2 = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    AMEditorPerfHandleDidEnterBackground();
+    [lateNegBg finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.18);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNeg2);
+
+    // Restore foreground & cancel BecomeActive auto-schedule for clean negative 3/4/5 isolation
+    AMEditorPerfHandleDidBecomeActive();
+    AMEditorPerfCancelPreRender();
+
+    // --- Negative 3: Entering ShareVC (export) while waiting -> late frame finish MUST NOT start prerender! ---
+    [player1 setRate:1.0f];
+    AuditTrackableRequest *lateNegExp = submitInFlightFrame(64);
+    int initNeg3 = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    _TtC12AlightMotion7ShareVC *shareVC = [[_TtC12AlightMotion7ShareVC alloc] init];
+    [shareVC viewWillAppear:NO];
+    [lateNegExp finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.18);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNeg3);
+    [shareVC viewDidDisappear:NO];
+    AMEditorPerfCancelPreRender();
+
+    // --- Negative 4: Real user interaction while waiting -> late frame finish MUST NOT start prerender! ---
+    [player1 setRate:1.0f];
+    AuditTrackableRequest *lateNegInter = submitInFlightFrame(65);
+    int initNeg4 = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    AMEditorPerformanceNotifyTouchActive(YES, @"TimelineView");
+    [lateNegInter finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.18);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNeg4);
+    atomic_store(&gInteracting, false);
+    gLastInteractionAt = 0;
+    AMEditorPerfRequestRestoreFullResolution(NO);
+    drainMainRunLoop(0.03);
+    [player1 seekToTime:CMTimeMake(30, 30)];
+
+    // --- Negative 5: Switching to another project while waiting -> old frame finish MUST NOT wake prerender! ---
+    [player1 setRate:1.0f];
+    AuditTrackableRequest *lateNegSwitch = submitInFlightFrame(66);
+    int initNeg5 = atomic_load(&gAuditPreRenderGenInitCount);
+    [player1 setRate:0.0f];
+    drainMainRunLoop(0.30);
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == YES);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    _TtC12AlightMotion13ProjectEditVC *vc2 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc2];
+    vc2.navigationController = nav;
+    [vc2 viewWillAppear:NO]; // project switch invalidates sid1 wait!
+    os_unfair_lock_lock(&gLiveStateLock);
+    assert(gPreRenderWaitingForIdle == NO);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    [lateNegSwitch finishWithComposedVideoFrame:pb];
+    drainMainRunLoop(0.18);
+    dispatch_sync(gPreRenderQueue, ^{});
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == initNeg5);
+
+    CVPixelBufferRelease(pb);
+    vc2.navigationController = nil;
+    vc2.isMovingFromParentViewController = YES;
+    [vc2 viewDidDisappear:NO];
+    printf("PASS [V12-PRERENDER-IDLE-WAKE]: Late-frame & fence-restore wake verified; play/bg/switch/export/interact cancellations & zero-dup verified\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -2582,7 +2822,8 @@ int main(void) {
         test_v10_adaptive_playback_scale_and_quality_upgrade(); fflush(stdout);
         test_v11_prerender_copy_preserves_ownership_and_stores_frames(); fflush(stdout);
         test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(); fflush(stdout);
-        printf("ALL 13 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v12_prerender_idle_wake_after_late_frame_and_cancellations(); fflush(stdout);
+        printf("ALL 14 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }

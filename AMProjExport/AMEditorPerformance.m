@@ -259,6 +259,14 @@ static _Atomic BOOL gPreRenderFrameInFlight = false;
 static uint64_t gActivePreRenderRunToken = 0;
 static uint64_t gActivePreRenderRunGen = 0;
 static uint64_t gActivePreRenderRunFgEpoch = 0;
+// 会话/前台纪元绑定的「等待空闲预渲染」一次性唤醒意图（仅在 gLiveStateLock 保护下读写）
+static BOOL gPreRenderWaitingForIdle = NO;
+static uint64_t gPreRenderWaitSessionID = 0;
+static uint64_t gPreRenderWaitFgEpoch = 0;
+static uint64_t gPreRenderWaitScheduleSeq = 0;
+static int gPreRenderWaitRetryCount = 0;
+static const int kAMPreRenderMaxWaitRetries = 3;
+static CFTimeInterval gLastSeekTraceAt = 0;
 
 static id gPendingScrubCompositor = nil;
 static SEL gPendingScrubSel = NULL;
@@ -383,6 +391,7 @@ static void (*orig_ShareVC_viewDidDisappear)(id, SEL, BOOL) = NULL;
 static void (*orig_AVPlayerLayer_setPlayer)(id, SEL, AVPlayer *) = NULL;
 static void (*orig_AVPlayer_replaceItem)(id, SEL, AVPlayerItem *) = NULL;
 static void (*orig_AVPlayer_setRate)(id, SEL, float) = NULL;
+static void (*orig_AVPlayer_seek)(id, SEL, CMTime) = NULL;
 static void (*orig_AVPlayer_seekComp)(id, SEL, CMTime, void (^)(BOOL)) = NULL;
 static void (*orig_AVPlayer_seekTol)(id, SEL, CMTime, CMTime, CMTime) = NULL;
 static void (*orig_AVPlayer_seekTolComp)(id, SEL, CMTime, CMTime, CMTime, void (^)(BOOL)) = NULL;
@@ -413,7 +422,18 @@ static void (*orig_UIControl_sendAction)(id, SEL, SEL, id, UIEvent *) = NULL;
 
 // MARK: - 前向声明
 
+typedef struct {
+    BOOL shouldWake;
+    uint64_t sessionID;
+    uint64_t fgEpoch;
+    uint64_t scheduleSeq;
+} AMPreRenderWakeTicket;
+
+static void AMEditorPerfClearWaitingPreRenderLocked(void);
+static AMPreRenderWakeTicket AMEditorPerfConsumeWaitingPreRenderWakeLocked(uint64_t curFgEpoch);
+static void AMEditorPerfDispatchPreRenderWakeTicket(AMPreRenderWakeTicket ticket, double delaySec, NSString *sourceTag);
 static void AMEditorPerfCancelPreRender(void);
+static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL fromIdleWake);
 static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec);
 static void AMEditorPerfUpdateCacheBarOnMain(void);
 static void AMEditorPerfScheduleDraftRestore(void);
@@ -1234,6 +1254,7 @@ static void AMEditorPerfMaybeRefreshPausedFrameOnMain(AVPlayer * _Nullable playe
     if (curSec < 0.05 && gLastKnownPlayheadSec > 0.25 && !atomic_load(&gInteracting)) return;
 
     atomic_store(&gBypassCacheForNextRefresh, true);
+    AMEditorPerfTraceEvent(@"perf.refresh_seek", [NSString stringWithFormat:@"to=%.2f", curSec]);
     if (orig_AVPlayer_seekTol) {
         orig_AVPlayer_seekTol(player, @selector(seekToTime:toleranceBefore:toleranceAfter:),
                              cur, kCMTimeZero, kCMTimeZero);
@@ -1257,7 +1278,7 @@ static void AMEditorPerfInvalidateAfterParameterEdit(void) {
 
 // MARK: - [GEMINI-AUDIT-02] 同锁准入互斥 + 零在途检查 + 原子倍率写入（彻底消除 TOCTOU）
 
-static void AMEditorPerfDrainPendingScrubIfIdle(void) {
+static BOOL AMEditorPerfDrainPendingScrubIfIdleReturningDispatched(void) {
     AVAsynchronousVideoCompositionRequest *queuedReq = nil;
     id queuedComp = nil;
     SEL queuedSel = NULL;
@@ -1276,7 +1297,13 @@ static void AMEditorPerfDrainPendingScrubIfIdle(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             hooked_AMCompositor_startRequest(queuedComp, queuedSel, queuedReq);
         });
+        return YES;
     }
+    return NO;
+}
+
+static void AMEditorPerfDrainPendingScrubIfIdle(void) {
+    (void)AMEditorPerfDrainPendingScrubIfIdleReturningDispatched();
 }
 
 static BOOL AMEditorPerfHasActiveUserGesture(void) {
@@ -1302,12 +1329,16 @@ static double AMEditorPerfRecentRenderAverageMSLocked(void) {
     return sum / (double)gRecentRenderRingCount;
 }
 
-static void AMEditorPerfReleaseBarrierAndDrainQueuedScrub(void) {
+static BOOL AMEditorPerfReleaseBarrierAndDrainQueuedScrubReturningDispatched(void) {
     os_unfair_lock_lock(&gLiveStateLock);
     gScaleTransitionBarrierActive = NO;
     gInternalCompSwap = NO;
     os_unfair_lock_unlock(&gLiveStateLock);
-    AMEditorPerfDrainPendingScrubIfIdle();
+    return AMEditorPerfDrainPendingScrubIfIdleReturningDispatched();
+}
+
+static void AMEditorPerfReleaseBarrierAndDrainQueuedScrub(void) {
+    (void)AMEditorPerfReleaseBarrierAndDrainQueuedScrubReturningDispatched();
 }
 
 static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
@@ -1422,6 +1453,7 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
         }
         os_unfair_lock_unlock(&gLiveStateLock);
 
+        BOOL drainedScrub = NO;
         if (wasDraft && origComp) {
             if (gAuditDuringBarrierHook) {
                 gAuditDuringBarrierHook();
@@ -1432,19 +1464,31 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
                 } @catch (__unused NSException *ex) {
                 }
             }
-            AMEditorPerfReleaseBarrierAndDrainQueuedScrub();
+            drainedScrub = AMEditorPerfReleaseBarrierAndDrainQueuedScrubReturningDispatched();
             AMEditorPerfTraceEvent(@"scale.restore", @"factor=1.00");
         }
         // 仅当确实从降清态切回原画且当前 item 未被 replaceCurrentItem 替换时，才刷新暂停定格帧！
         if (wantRefresh && wasDraft) {
             AMEditorPerfMaybeRefreshPausedFrameOnMain(player, item);
         }
+        if (!drainedScrub) {
+            os_unfair_lock_lock(&gLiveStateLock);
+            AMPreRenderWakeTicket preWake = AMEditorPerfConsumeWaitingPreRenderWakeLocked(atomic_load(&gAppForegroundEpoch));
+            os_unfair_lock_unlock(&gLiveStateLock);
+            if (preWake.shouldWake) {
+                AMEditorPerfDispatchPreRenderWakeTicket(preWake, 0.06, @"fence_restore");
+            }
+        }
         return;
     }
 
     if (!wantDraft) {
+        AMPreRenderWakeTicket preWake = AMEditorPerfConsumeWaitingPreRenderWakeLocked(atomic_load(&gAppForegroundEpoch));
         os_unfair_lock_unlock(&gLiveStateLock);
-        AMEditorPerfDrainPendingScrubIfIdle();
+        BOOL drainedScrub = AMEditorPerfDrainPendingScrubIfIdleReturningDispatched();
+        if (!drainedScrub && preWake.shouldWake) {
+            AMEditorPerfDispatchPreRenderWakeTicket(preWake, 0.05, @"fence_idle");
+        }
         return;
     }
 
@@ -1456,8 +1500,12 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
     if (sameScaleAlready || !preparedDraftComp || origComp != snapOrigComp || gLiveBoundSessionID != snapBoundSid ||
         !player || !item || !origComp || rateMismatch ||
         !atomic_load(&gEditorActive) || atomic_load(&gExportActive) || !atomic_load(&gAppInForeground)) {
+        AMPreRenderWakeTicket preWake = AMEditorPerfConsumeWaitingPreRenderWakeLocked(atomic_load(&gAppForegroundEpoch));
         os_unfair_lock_unlock(&gLiveStateLock);
-        AMEditorPerfDrainPendingScrubIfIdle();
+        BOOL drainedScrub = AMEditorPerfDrainPendingScrubIfIdleReturningDispatched();
+        if (!drainedScrub && preWake.shouldWake) {
+            AMEditorPerfDispatchPreRenderWakeTicket(preWake, 0.05, @"fence_skip");
+        }
         return;
     }
 
@@ -1503,7 +1551,15 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
         ++gScaleEpoch;
         os_unfair_lock_unlock(&gLiveStateLock);
     } @finally {
-        AMEditorPerfReleaseBarrierAndDrainQueuedScrub();
+        BOOL drainedScrub = AMEditorPerfReleaseBarrierAndDrainQueuedScrubReturningDispatched();
+        if (!drainedScrub) {
+            os_unfair_lock_lock(&gLiveStateLock);
+            AMPreRenderWakeTicket preWake = AMEditorPerfConsumeWaitingPreRenderWakeLocked(atomic_load(&gAppForegroundEpoch));
+            os_unfair_lock_unlock(&gLiveStateLock);
+            if (preWake.shouldWake) {
+                AMEditorPerfDispatchPreRenderWakeTicket(preWake, 0.05, @"fence_release");
+            }
+        }
     }
 }
 
@@ -1615,6 +1671,95 @@ static void AMEditorPerfScheduleDraftRestore(void) {
 
 // MARK: - AE 风格播放头附近后台分段预渲染（[GEMINI-AUDIT-04] 严格受前台纪元与取消令牌保护）
 
+static void AMEditorPerfClearWaitingPreRenderLocked(void) {
+    gPreRenderWaitingForIdle = NO;
+    gPreRenderWaitSessionID = 0;
+    gPreRenderWaitFgEpoch = 0;
+    gPreRenderWaitScheduleSeq = 0;
+    gPreRenderWaitRetryCount = 0;
+}
+
+static AMPreRenderWakeTicket AMEditorPerfConsumeWaitingPreRenderWakeLocked(uint64_t curFgEpoch) {
+    AMPreRenderWakeTicket ticket = {NO, 0, 0, 0};
+    if (!gPreRenderWaitingForIdle) return ticket;
+
+    BOOL invalid = !atomic_load(&gAppInForeground) ||
+                   (curFgEpoch != gPreRenderWaitFgEpoch) ||
+                   !atomic_load(&gEditorActive) ||
+                   atomic_load(&gExportActive) ||
+                   atomic_load(&gInteracting) ||
+                   atomic_load(&gEditingParameter) ||
+                   gUserWantsPlaying ||
+                   atomic_load(&gUserWantsPlayingFast) ||
+                   gBgPauseCandidateActive ||
+                   gBgRebuildAwaitingSeek ||
+                   (gActiveProjectSessionID == 0) ||
+                   (gLiveBoundSessionID != gActiveProjectSessionID) ||
+                   (gPreRenderWaitSessionID != gLiveBoundSessionID) ||
+                   (gPreRenderWaitScheduleSeq != gPreRenderScheduleSeq) ||
+                   (gActivePreRenderGen != nil) ||
+                   (gLivePlayer == nil) ||
+                   (gLivePlayerItem == nil) ||
+                   (gOrigVideoComp == nil);
+    if (invalid) {
+        AMEditorPerfClearWaitingPreRenderLocked();
+        return ticket;
+    }
+
+    BOOL stillBusy = (gLiveRendersInFlightLocked > 0) ||
+                     (gInFlightOrigInstrRenders > 0) ||
+                     (gPendingScrubRequest != nil) ||
+                     gScaleTransitionBarrierActive ||
+                     gDraftModeActive ||
+                     gPendingEnterDraft ||
+                     gPendingRestoreFull;
+    if (stillBusy) {
+        return ticket;
+    }
+
+    ticket.shouldWake = YES;
+    ticket.sessionID = gPreRenderWaitSessionID;
+    ticket.fgEpoch = gPreRenderWaitFgEpoch;
+    ticket.scheduleSeq = gPreRenderWaitScheduleSeq;
+    // 一次性消费等待标志（保留 gPreRenderWaitRetryCount 受控上限，防止刷新帧产生无界重挂）
+    gPreRenderWaitingForIdle = NO;
+    gPreRenderWaitSessionID = 0;
+    gPreRenderWaitFgEpoch = 0;
+    gPreRenderWaitScheduleSeq = 0;
+    return ticket;
+}
+
+static void AMEditorPerfDispatchPreRenderWakeTicket(AMPreRenderWakeTicket ticket, double delaySec, NSString *sourceTag) {
+    if (!ticket.shouldWake) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!atomic_load(&gAppInForeground) ||
+            atomic_load(&gAppForegroundEpoch) != ticket.fgEpoch ||
+            !atomic_load(&gEditorActive) ||
+            atomic_load(&gExportActive) ||
+            atomic_load(&gInteracting) ||
+            atomic_load(&gEditingParameter) ||
+            atomic_load(&gUserWantsPlayingFast) ||
+            AMEditorPerfHasActiveUserGesture()) {
+            return;
+        }
+        os_unfair_lock_lock(&gLiveStateLock);
+        BOOL stillValid = (gActiveProjectSessionID == ticket.sessionID) &&
+                          (gLiveBoundSessionID == ticket.sessionID) &&
+                          (gPreRenderScheduleSeq == ticket.scheduleSeq) &&
+                          !gUserWantsPlaying &&
+                          !gBgPauseCandidateActive &&
+                          !gBgRebuildAwaitingSeek &&
+                          (gActivePreRenderGen == nil) &&
+                          (gLivePlayer != nil) &&
+                          (gLivePlayer.rate <= 0.01f);
+        os_unfair_lock_unlock(&gLiveStateLock);
+        if (!stillValid) return;
+
+        AMEditorPerfTraceEvent(@"pre.wake", [NSString stringWithFormat:@"src=%@", sourceTag ?: @"?"]);
+        AMEditorPerfSchedulePreRenderAfterIdleInternal(delaySec, YES);
+    });
+}
+
 static void AMEditorPerfCancelPreRender(void) {
     os_unfair_lock_lock(&gCacheLock);
     uint64_t nt = ++gPreRenderCancelTokenLocked;
@@ -1626,6 +1771,8 @@ static void AMEditorPerfCancelPreRender(void) {
     gActivePreRenderGen = nil;
     gPreRenderVideoComp = nil;
     gActivePreRenderRunToken = 0;
+    AMEditorPerfClearWaitingPreRenderLocked();
+    ++gPreRenderScheduleSeq;
     os_unfair_lock_unlock(&gLiveStateLock);
 
     if (gen) {
@@ -1634,9 +1781,13 @@ static void AMEditorPerfCancelPreRender(void) {
 }
 
 static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
+    AMEditorPerfSchedulePreRenderAfterIdleInternal(delaySec, NO);
+}
+
+static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL fromIdleWake) {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            AMEditorPerfSchedulePreRenderAfterIdle(delaySec);
+            AMEditorPerfSchedulePreRenderAfterIdleInternal(delaySec, fromIdleWake);
         });
         return;
     }
@@ -1645,6 +1796,14 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
     }
 
     os_unfair_lock_lock(&gLiveStateLock);
+    if (!fromIdleWake) {
+        AMEditorPerfClearWaitingPreRenderLocked();
+    } else {
+        gPreRenderWaitingForIdle = NO;
+        gPreRenderWaitSessionID = 0;
+        gPreRenderWaitFgEpoch = 0;
+        gPreRenderWaitScheduleSeq = 0;
+    }
     uint64_t schedSeq = ++gPreRenderScheduleSeq;
     os_unfair_lock_unlock(&gLiveStateLock);
     uint64_t schedFgEpoch = atomic_load(&gAppForegroundEpoch);
@@ -1657,7 +1816,9 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
             !atomic_load(&gEditorActive) ||
             atomic_load(&gExportActive) ||
             atomic_load(&gInteracting) ||
-            atomic_load(&gEditingParameter)) {
+            atomic_load(&gEditingParameter) ||
+            atomic_load(&gUserWantsPlayingFast) ||
+            AMEditorPerfHasActiveUserGesture()) {
             return;
         }
         if (CACurrentMediaTime() - gLastInteractionAt < 0.18) {
@@ -1665,7 +1826,13 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
         }
 
         os_unfair_lock_lock(&gLiveStateLock);
-        if (schedSeq != gPreRenderScheduleSeq || gLiveBoundSessionID == 0 || gLiveBoundSessionID != gActiveProjectSessionID) {
+        if (schedSeq != gPreRenderScheduleSeq ||
+            gLiveBoundSessionID == 0 ||
+            gLiveBoundSessionID != gActiveProjectSessionID ||
+            gUserWantsPlaying ||
+            gBgPauseCandidateActive ||
+            gBgRebuildAwaitingSeek ||
+            gActivePreRenderGen != nil) {
             os_unfair_lock_unlock(&gLiveStateLock);
             return;
         }
@@ -1673,13 +1840,48 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
         AVPlayer *player = gLivePlayer;
         AVPlayerItem *item = gLivePlayerItem;
         AVVideoComposition *origComp = gOrigVideoComp;
-        BOOL isDraft = gDraftModeActive || gPendingEnterDraft || gPendingRestoreFull ||
-                       gBgPauseCandidateActive || gBgRebuildAwaitingSeek;
-        int32_t inFlight = gInFlightOrigInstrRenders + gLiveRendersInFlightLocked;
+        BOOL isDraftOrFence = gDraftModeActive || gPendingEnterDraft || gPendingRestoreFull || gScaleTransitionBarrierActive;
+        int32_t liveInF = gLiveRendersInFlightLocked;
+        int32_t origInF = gInFlightOrigInstrRenders;
+        int32_t inFlight = origInF + liveInF;
+        BOOL hasPendingScrub = (gPendingScrubRequest != nil);
+
+        if (!player || !item || !origComp || player.rate > 0.01f || atomic_load(&gUserWantsPlayingFast)) {
+            os_unfair_lock_unlock(&gLiveStateLock);
+            return;
+        }
+        if (isDraftOrFence || inFlight > 0 || hasPendingScrub) {
+            // [P2 修复] idle deadline 到达时仍有最后实时帧在途或倍率栅栏未释放：
+            // 同一把 gLiveStateLock 内登记与会话+前台纪元绑定的「等待空闲」一次性唤醒意图（有界 <= 3 次，零 busy loop），
+            // 待最后在途帧完成（CleanupRequest）或倍率栅栏释放时受控唤醒一次！
+            BOOL registeredWait = NO;
+            int waitRetry = gPreRenderWaitRetryCount;
+            if (gPreRenderWaitRetryCount < kAMPreRenderMaxWaitRetries &&
+                atomic_load(&gAppInForeground) &&
+                atomic_load(&gAppForegroundEpoch) == schedFgEpoch &&
+                atomic_load(&gEditorActive) &&
+                !atomic_load(&gExportActive) &&
+                !atomic_load(&gInteracting) &&
+                !atomic_load(&gEditingParameter)) {
+                gPreRenderWaitingForIdle = YES;
+                gPreRenderWaitSessionID = boundSid;
+                gPreRenderWaitFgEpoch = schedFgEpoch;
+                gPreRenderWaitScheduleSeq = schedSeq;
+                gPreRenderWaitRetryCount++;
+                waitRetry = gPreRenderWaitRetryCount;
+                registeredWait = YES;
+            }
+            os_unfair_lock_unlock(&gLiveStateLock);
+            if (registeredWait) {
+                AMEditorPerfTraceEvent(@"pre.wait",
+                                       [NSString stringWithFormat:@"inF=%d/%d drf=%d pScrub=%d r=%d",
+                                        liveInF, origInF, isDraftOrFence ? 1 : 0, hasPendingScrub ? 1 : 0, waitRetry]);
+            }
+            return;
+        }
+        AMEditorPerfClearWaitingPreRenderLocked();
         os_unfair_lock_unlock(&gLiveStateLock);
 
-        if (!player || !item || !origComp || isDraft || inFlight > 0) return;
-        if (player.rate > 0.01f || atomic_load(&gUserWantsPlayingFast)) return;
         if (NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateCritical) return;
         if (AMEditorPerfMemoryFootprintBytes() > kAMPreRenderMemCeil) return;
 
@@ -1819,7 +2021,29 @@ static void AMEditorPerfSchedulePreRenderAfterIdle(double delaySec) {
         generator.requestedTimeToleranceAfter = kCMTimeZero;
 
         os_unfair_lock_lock(&gLiveStateLock);
-        if (gActivePreRenderGen) [gActivePreRenderGen cancelAllCGImageGeneration];
+        BOOL stillCommitSafe = (schedSeq == gPreRenderScheduleSeq) &&
+                               (gActiveProjectSessionID == sessionID) &&
+                               (gLiveBoundSessionID == sessionID) &&
+                               !gUserWantsPlaying &&
+                               !gBgPauseCandidateActive &&
+                               !gBgRebuildAwaitingSeek &&
+                               !gDraftModeActive &&
+                               !gPendingEnterDraft &&
+                               !gPendingRestoreFull &&
+                               !gScaleTransitionBarrierActive &&
+                               (gLiveRendersInFlightLocked == 0) &&
+                               (gInFlightOrigInstrRenders == 0) &&
+                               (gActivePreRenderGen == nil) &&
+                               atomic_load(&gAppInForeground) &&
+                               (atomic_load(&gAppForegroundEpoch) == schedFgEpoch) &&
+                               atomic_load(&gEditorActive) &&
+                               !atomic_load(&gExportActive) &&
+                               !atomic_load(&gInteracting) &&
+                               !atomic_load(&gEditingParameter);
+        if (!stillCommitSafe) {
+            os_unfair_lock_unlock(&gLiveStateLock);
+            return;
+        }
         gActivePreRenderGen = generator;
         gPreRenderVideoComp = installedPreComp;
         gActivePreRenderRunToken = token;
@@ -2211,6 +2435,7 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gConsecutiveBgRebuildResumes = 0;
         gLastBgRebuildPlayheadSec = -1.0;
         gLastReplaceItemAt = 0;
+        AMEditorPerfClearWaitingPreRenderLocked();
         ++gPreRenderScheduleSeq;
         ++gDraftRestoreSeq;
         os_unfair_lock_unlock(&gLiveStateLock);
@@ -2301,6 +2526,7 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gConsecutiveBgRebuildResumes = 0;
         gLastBgRebuildPlayheadSec = -1.0;
         gLastReplaceItemAt = 0;
+        AMEditorPerfClearWaitingPreRenderLocked();
         ++gPreRenderScheduleSeq;
         ++gDraftRestoreSeq;
     } else {
@@ -2346,6 +2572,8 @@ static void hooked_ShareVC_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     atomic_store(&gExportActive, true);
     os_unfair_lock_lock(&gLiveStateLock);
     AMEditorPerfCancelPendingBgRebuildResumeLocked();
+    AMEditorPerfClearWaitingPreRenderLocked();
+    ++gPreRenderScheduleSeq;
     os_unfair_lock_unlock(&gLiveStateLock);
     AMEditorPerfFlushPendingScrub();
     AMEditorPerfCancelPreRender();
@@ -2581,8 +2809,16 @@ static void AMEditorPerfExecuteBgRebuildResumeOnMain(AVPlayer * _Nullable player
 }
 
 static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
+    AVPlayer *player = (AVPlayer *)self;
+    AVPlayerItem *oldItem = player.currentItem;
+    double curBefore = CMTimeGetSeconds(player.currentTime);
+    if (!isfinite(curBefore)) curBefore = -1.0;
+
     if (orig_AVPlayer_replaceItem) orig_AVPlayer_replaceItem(self, _cmd, item);
     if (!item) return;
+
+    double curAfter = CMTimeGetSeconds(player.currentTime);
+    if (!isfinite(curAfter)) curAfter = -1.0;
 
     CFTimeInterval now = CACurrentMediaTime();
     uint64_t fgEpoch = atomic_load(&gAppForegroundEpoch);
@@ -2639,6 +2875,8 @@ static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
                 attemptNum = gConsecutiveBgRebuildResumes;
                 gUserWantsPlaying = YES;
                 atomic_store(&gUserWantsPlayingFast, true);
+                AMEditorPerfClearWaitingPreRenderLocked();
+                ++gPreRenderScheduleSeq;
                 resumeSid = sid;
                 resumeRate = gBgRebuildResumeRate;
                 savedSec = candSec;
@@ -2650,8 +2888,9 @@ static void hooked_AVPlayer_replaceItem(id self, SEL _cmd, AVPlayerItem *item) {
     if (isLive && sid != 0) {
         AMEditorPerfBindLiveItemForSession((AVPlayer *)self, item, sid);
         AMEditorPerfTraceEvent(@"item.replace",
-                               [NSString stringWithFormat:@"main=%d bgMatch=%d saved=%.2f att=%d",
-                                isMain ? 1 : 0, matchedBgRebuild ? 1 : 0, savedSec, attemptNum]);
+                               [NSString stringWithFormat:@"main=%d bgMatch=%d saved=%.2f pre=%.2f post=%.2f same=%d att=%d",
+                                isMain ? 1 : 0, matchedBgRebuild ? 1 : 0, savedSec, curBefore, curAfter,
+                                (oldItem == item) ? 1 : 0, attemptNum]);
         if (matchedBgRebuild) {
             __weak AVPlayer *weakPlayer = (AVPlayer *)self;
             __weak AVPlayerItem *weakItem = item;
@@ -2771,6 +3010,8 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
             gLastLivePlayRate = rate;
             atomic_store(&gUserWantsPlayingFast, true);
             atomic_store(&gConsecutivePreviewFrameErrors, 0);
+            AMEditorPerfClearWaitingPreRenderLocked();
+            ++gPreRenderScheduleSeq;
             if (!isInternalResume) {
                 // 仅在真实用户主动点播放时重置连续续播计数与上次卡顿/重建锚点
                 gConsecutiveAutoResumes = 0;
@@ -2983,8 +3224,43 @@ static void (^ _Nullable AMEditorPerfWrapSeekCompletionIfBgRebuild(AVPlayer *pla
     };
 }
 
+static void AMEditorPerfTraceLiveSeek(AVPlayer *player, NSString *apiTag, CMTime time, BOOL bgWrapped) {
+    if (!player || !atomic_load(&gEditorActive)) return;
+    double targetSec = CMTimeGetSeconds(time);
+    if (!isfinite(targetSec)) targetSec = -1.0;
+    BOOL interacting = atomic_load(&gInteracting);
+    CFTimeInterval now = CACurrentMediaTime();
+
+    os_unfair_lock_lock(&gLiveStateLock);
+    BOOL isLive = (gLivePlayer == player);
+    BOOL shouldLog = NO;
+    if (isLive) {
+        // 非拖动时全量记录每一次 seek（含 seek(0) 现场取证）；高速拖动时仅记录 seek(0) 或每 0.25s 采样一次避免刷爆日志
+        if (!interacting || targetSec < 0.05 || (now - gLastSeekTraceAt >= 0.25)) {
+            gLastSeekTraceAt = now;
+            shouldLog = YES;
+        }
+    }
+    os_unfair_lock_unlock(&gLiveStateLock);
+    if (!shouldLog) return;
+
+    double curBefore = CMTimeGetSeconds(player.currentTime);
+    if (!isfinite(curBefore)) curBefore = -1.0;
+    AMEditorPerfTraceEvent(@"player.seek",
+                           [NSString stringWithFormat:@"api=%@ to=%.2f pre=%.2f main=%d bgW=%d",
+                            apiTag ?: @"?", targetSec, curBefore, NSThread.isMainThread ? 1 : 0, bgWrapped ? 1 : 0]);
+}
+
+static void hooked_AVPlayer_seek(id self, SEL _cmd, CMTime time) {
+    AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"s0", time, NO);
+    if (orig_AVPlayer_seek) {
+        orig_AVPlayer_seek(self, _cmd, time);
+    }
+}
+
 static void hooked_AVPlayer_seekComp(id self, SEL _cmd, CMTime time, void (^completionHandler)(BOOL)) {
     void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild((AVPlayer *)self, time, completionHandler);
+    AMEditorPerfTraceLiveSeek((AVPlayer *)self, @"sc", time, wrapped != nil);
     if (orig_AVPlayer_seekComp) {
         orig_AVPlayer_seekComp(self, _cmd, time, wrapped ?: completionHandler);
     }
@@ -2992,6 +3268,7 @@ static void hooked_AVPlayer_seekComp(id self, SEL _cmd, CMTime time, void (^comp
 
 static void hooked_AVPlayer_seekTol(id self, SEL _cmd, CMTime time, CMTime tolBefore, CMTime tolAfter) {
     AVPlayer *player = (AVPlayer *)self;
+    AMEditorPerfTraceLiveSeek(player, @"st", time, NO);
     if (CMTIME_COMPARE_INLINE(tolBefore, ==, kCMTimeZero) &&
         CMTIME_COMPARE_INLINE(tolAfter, ==, kCMTimeZero)) {
         CMTime scrubTol = kCMTimeZero;
@@ -3007,6 +3284,7 @@ static void hooked_AVPlayer_seekTolComp(id self, SEL _cmd, CMTime time, CMTime t
                                         void (^completionHandler)(BOOL)) {
     AVPlayer *player = (AVPlayer *)self;
     void (^wrapped)(BOOL) = AMEditorPerfWrapSeekCompletionIfBgRebuild(player, time, completionHandler);
+    AMEditorPerfTraceLiveSeek(player, @"stc", time, wrapped != nil);
     void (^effectiveComp)(BOOL) = wrapped ?: completionHandler;
     if (!wrapped &&
         CMTIME_COMPARE_INLINE(tolBefore, ==, kCMTimeZero) &&
@@ -3039,6 +3317,9 @@ static void hooked_AVPlayerItem_setVideoComp(id self, SEL _cmd, AVVideoCompositi
     os_unfair_lock_unlock(&gLiveStateLock);
     if (isLive && sid != 0) {
         AMEditorPerfBindLiveItemForSession(player, (AVPlayerItem *)self, sid);
+        AMEditorPerfTraceEvent(@"item.set_comp",
+                               [NSString stringWithFormat:@"main=%d rs=%.2f",
+                                NSThread.isMainThread ? 1 : 0, comp.renderScale]);
     }
 }
 
@@ -3752,6 +4033,10 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
         gPendingScrubCompositor = nil;
         gPendingScrubSel = NULL;
     }
+    AMPreRenderWakeTicket preWake = {NO, 0, 0, 0};
+    if (!needFenceTransition && !nextReq && gLiveRendersInFlightLocked == 0 && gInFlightOrigInstrRenders == 0) {
+        preWake = AMEditorPerfConsumeWaitingPreRenderWakeLocked(atomic_load(&gAppForegroundEpoch));
+    }
     os_unfair_lock_unlock(&gLiveStateLock);
 
     // 在途未跨越倍率纪元且携带有效生成票据时，执行零 Pool 滞留快拷异步入库
@@ -3807,6 +4092,8 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             hooked_AMCompositor_startRequest(nextComp, nextSel, nextReq);
         });
+    } else if (preWake.shouldWake) {
+        AMEditorPerfDispatchPreRenderWakeTicket(preWake, 0.05, @"cleanup");
     }
 
     AMEditorPerfMaybeReportTelemetry();
@@ -3961,6 +4248,7 @@ static void AMEditorPerfHandleDidEnterBackground(void) {
     AMEditorPerfCancelPendingBgRebuildResumeLocked();
     gConsecutiveBgRebuildResumes = 0;
     gLastBgRebuildPlayheadSec = -1.0;
+    AMEditorPerfClearWaitingPreRenderLocked();
     ++gPreRenderScheduleSeq;
     ++gDraftRestoreSeq;
     gPendingEnterDraft = NO;
@@ -4061,6 +4349,8 @@ void AMEditorPerformanceInstall(void) {
                              (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
         AMEditorPerfSafeHook(AVPlayer.class, @selector(setRate:),
                              (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+        AMEditorPerfSafeHook(AVPlayer.class, @selector(seekToTime:),
+                             (IMP)hooked_AVPlayer_seek, (IMP *)&orig_AVPlayer_seek);
         AMEditorPerfSafeHook(AVPlayer.class, @selector(seekToTime:completionHandler:),
                              (IMP)hooked_AVPlayer_seekComp, (IMP *)&orig_AVPlayer_seekComp);
         AMEditorPerfSafeHook(AVPlayer.class, @selector(seekToTime:toleranceBefore:toleranceAfter:),
@@ -4212,6 +4502,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v11 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v12 installed (Build 865)");
     });
 }
