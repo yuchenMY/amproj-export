@@ -1109,6 +1109,10 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
     atomic_store(&gAppInForeground, true);
     atomic_store(&gStatMetalRenderCount, 10);
     atomic_store(&gStatMetalRenderTotalUS, 450000); // 45ms avg -> qualifies for draft when scrubbing
+    os_unfair_lock_lock(&gLiveStateLock);
+    gRecentRenderRingCount = 0;
+    gRecentRenderRingIdx = 0;
+    os_unfair_lock_unlock(&gLiveStateLock);
 
     _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
     gInstrOffsetsResolved = NO;

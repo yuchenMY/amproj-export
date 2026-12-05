@@ -1212,6 +1212,7 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
     AVVideoComposition *snapOrigComp = gOrigVideoComp;
     uint64_t snapBoundSid = gLiveBoundSessionID;
     double recentAvgMS = AMEditorPerfRecentRenderAverageMSLocked();
+    int recentCount = gRecentRenderRingCount;
     os_unfair_lock_unlock(&gLiveStateLock);
 
     if (!wantRestore && !wantDraft) {
@@ -1227,7 +1228,7 @@ static void AMEditorPerfProcessPendingScaleTransitionsOnMain(void) {
     if (wantDraft && snapOrigComp && snapBoundSid != 0) {
         uint64_t mCnt = atomic_load(&gStatMetalRenderCount);
         double avgMS = mCnt ? ((double)atomic_load(&gStatMetalRenderTotalUS) / (double)mCnt / 1000.0) : 30.0;
-        double effectiveMS = (recentAvgMS > 1.0) ? recentAvgMS : avgMS;
+        double effectiveMS = (recentCount >= 4 && recentAvgMS > 1.0) ? recentAvgMS : avgMS;
         CGSize sz = snapOrigComp.renderSize;
         CGFloat maxEdge = MAX(sz.width, sz.height);
         BOOL eligible = requestedForPlayback
@@ -2021,6 +2022,8 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gUserWantsPlaying = NO;
         atomic_store(&gUserWantsPlayingFast, false);
         atomic_store(&gConsecutivePreviewFrameErrors, 0);
+        atomic_store(&gStatMetalRenderCount, 0);
+        atomic_store(&gStatMetalRenderTotalUS, 0);
         gRecentRenderRingCount = 0;
         gRecentRenderRingIdx = 0;
         gConsecutiveAutoResumes = 0;
@@ -2102,6 +2105,8 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gUserWantsPlaying = NO;
         atomic_store(&gUserWantsPlayingFast, false);
         atomic_store(&gConsecutivePreviewFrameErrors, 0);
+        atomic_store(&gStatMetalRenderCount, 0);
+        atomic_store(&gStatMetalRenderTotalUS, 0);
         gRecentRenderRingCount = 0;
         gRecentRenderRingIdx = 0;
         gPendingTargetScale = 0.0f;
@@ -2431,7 +2436,7 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
                 uint64_t mCnt = atomic_load(&gStatMetalRenderCount);
                 double avgMS = mCnt ? ((double)atomic_load(&gStatMetalRenderTotalUS) / (double)mCnt / 1000.0) : 0.0;
                 double recMS = AMEditorPerfRecentRenderAverageMSLocked();
-                double refMS = (recMS > 1.0) ? recMS : avgMS;
+                double refMS = (gRecentRenderRingCount >= 4 && recMS > 1.0) ? recMS : avgMS;
                 NSProcessInfoThermalState th = NSProcessInfo.processInfo.thermalState;
                 if (maxEdge >= 900.0 && (refMS >= 26.0 || th >= NSProcessInfoThermalStateSerious)) {
                     shouldAdaptPlayScale = YES;
