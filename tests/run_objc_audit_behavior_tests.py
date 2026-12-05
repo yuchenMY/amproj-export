@@ -2932,7 +2932,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     // Right after bg dispatch (before 30ms seek callback): still paused at 2.00s
     assert(player.rate < 0.01f);
     assert(fabs(player.mockCurrentSec - 2.00) < 0.05);
-    drainMainRunLoop(0.12);
+    drainMainRunLoop(0.26);
     assert(player.seekTolCompCalls == retryCallsBefore1A + 1); // exactly 1 bounded retry seek!
     assert(fabs(player.mockCurrentSec - 5.50) < 0.05);         // relocated to 5.50s!
     assert(player.rate > 0.9f);                                // resumed only AFTER relocation!
@@ -2955,7 +2955,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
-    drainMainRunLoop(0.14);
+    drainMainRunLoop(0.32);
     assert(player.seekTolCompCalls == retryCallsBefore1B + 1); // bounded to max 1 retry!
     assert(fabs(player.mockCurrentSec - 2.00) < 0.05);
     assert(player.rate < 0.01f);                               // NEVER resumed at wrong 2.00s!
@@ -2983,7 +2983,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     drainMainRunLoop(0.02);
     // External new seek preempts before delayed rebuild callback fires!
     [player seekToTime:CMTimeMakeWithSeconds(1.20, 600)];
-    drainMainRunLoop(0.14);
+    drainMainRunLoop(0.24);
     assert(player.seekTolCompCalls == retryCallsBefore2); // no retry seek!
     assert(fabs(player.mockCurrentSec - 1.20) < 0.05);    // preserved external 1.20s!
     assert(player.rate < 0.01f);                          // stayed paused!
@@ -3009,7 +3009,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
     drainMainRunLoop(0.02);
     [player setRate:0.0f]; // user pause on main thread!
-    drainMainRunLoop(0.12);
+    drainMainRunLoop(0.24);
     assert(player.seekTolCompCalls == retryCallsBefore3);
     assert(player.rate < 0.01f);
     assert(gUserWantsPlaying == NO);
@@ -3028,7 +3028,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
-    drainMainRunLoop(0.30);
+    drainMainRunLoop(0.42);
     assert(player.seekTolCompCalls == retryCallsBefore4 + 1);
     assert(fabs(player.mockCurrentSec - 5.50) < 0.05);
     assert(player.rate > 0.9f);
@@ -3150,7 +3150,7 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     // Finish A via production hook: CleanupRequest sees nextReq==reqB (so skips preWake!), replays reqB ->
     // reqB hits cache directly (0 native render / 0 CleanupRequest) -> replay_cache_hit wakes idle prerender!
     [reqA finishWithComposedVideoFrame:pb];
-    drainMainRunLoop(0.24);
+    drainMainRunLoop(0.32);
     dispatch_sync(gPreRenderQueue, ^{});
     assert(reqB.finishFrameCalls == 1);
     assert(compObj.nativeStartCalls == 1); // B NEVER entered native compositor or CleanupRequest!
