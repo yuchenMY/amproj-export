@@ -18341,11 +18341,48 @@ static void hooked_shareNCOnTapExport(id self, SEL _cmd, id sender) {
     });
 }
 
+#if AMPROJ_CLOUD_SYNC
+static const void *kAMProjSuppressedEditorAccountNavKey = &kAMProjSuppressedEditorAccountNavKey;
+
+static BOOL amproj_controllerContainsAccountOrNativeAccount(UIViewController *controller, NSUInteger depth) {
+    if (!controller || depth > 6) return NO;
+    NSString *clsName = NSStringFromClass(controller.class) ?: @"";
+    if ([clsName isEqualToString:@"AMCloudAccountViewController"] ||
+        [clsName isEqualToString:@"AMCloudAccountWebViewController"] ||
+        [clsName isEqualToString:@"AlightMotion.MyAccountVC"] ||
+        [clsName isEqualToString:@"_TtC12AlightMotion11MyAccountVC"]) {
+        return YES;
+    }
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        UINavigationController *nav = (UINavigationController *)controller;
+        if (amproj_controllerContainsAccountOrNativeAccount(nav.topViewController, depth + 1)) return YES;
+        for (UIViewController *child in nav.viewControllers) {
+            if (child != nav.topViewController &&
+                amproj_controllerContainsAccountOrNativeAccount(child, depth + 1)) {
+                return YES;
+            }
+        }
+    } else if ([controller isKindOfClass:UITabBarController.class]) {
+        UIViewController *sel = ((UITabBarController *)controller).selectedViewController;
+        if (sel && sel != controller &&
+            amproj_controllerContainsAccountOrNativeAccount(sel, depth + 1)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+#endif
+
 static void hooked_navigationPush(id self, SEL _cmd,
                                   UIViewController *viewController,
                                   BOOL animated) {
+    NSString *pushedClassName = NSStringFromClass(viewController.class) ?: @"?";
+    if ([pushedClassName isEqualToString:@"AlightMotion.ProjectEditVC"] ||
+        [pushedClassName isEqualToString:@"_TtC12AlightMotion13ProjectEditVC"]) {
+        AMEditorPerformanceMarkEditorEntering();
+    }
 #if AMPROJ_BETA_DIAGNOSTICS || AMPROJ_ON_DEMAND_DIAGNOSTICS
-    AMProjBetaDiagnosticsNote(@"page.push", NSStringFromClass(viewController.class) ?: @"?");
+    AMProjBetaDiagnosticsNote(@"page.push", pushedClassName);
 #endif
 #if AMPROJ_CLOUD_SYNC
     UIViewController *accountReplacement = nil;
@@ -18354,6 +18391,22 @@ static void hooked_navigationPush(id self, SEL _cmd,
             (UINavigationController *)self, viewController);
     }
     if (accountReplacement && orig_navigationPush) {
+        UINavigationController *nav = (UINavigationController *)self;
+        if (AMEditorPerformanceIsEditorActiveOrEntering()) {
+            // 编辑器打开工程瞬间 AM 原生会先创建 UINavigationController 并 push MyAccountVC，随后立刻 present；
+            // 若栈中已有页面则直接拦截不推入，若是新建容器首帧推入则标记该容器并在 present 阶段彻底拦截，绝不闪跳用户页！
+            amproj_logCriticalEvent(@"cloud.account.editor_push_suppressed", @{
+                @"controller": pushedClassName,
+                @"stack_count": @(nav.viewControllers.count)
+            });
+            objc_setAssociatedObject(nav, kAMProjSuppressedEditorAccountNavKey,
+                                     @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (nav.viewControllers.count > 0) {
+                return;
+            }
+            orig_navigationPush(self, _cmd, accountReplacement, NO);
+            return;
+        }
         amproj_logCriticalEvent(@"cloud.account.native_push_forward", @{
             @"replacement": NSStringFromClass(accountReplacement.class) ?: @""
         });
@@ -19505,14 +19558,24 @@ static void hooked_presentVC(id self, SEL _cmd, UIViewController *controller,
     // repack's own crack module (handleIntroFlowHook*); intercepting those
     // presentations deadlocked the launch. They are no longer touched here.
 #if AMPROJ_CLOUD_SYNC
+    if (AMEditorPerformanceIsEditorActiveOrEntering() &&
+        (objc_getAssociatedObject(controller, kAMProjSuppressedEditorAccountNavKey) != nil ||
+         amproj_controllerContainsAccountOrNativeAccount(controller, 0))) {
+        // 编辑器打开工程时 AM 原生偶尔会触发一次后台账号弹窗（含先 push 替换为 AMCloudAccountViewController 再 present），
+        // 此时直接静默拦截，绝不闪跳用户页。
+        amproj_logCriticalEvent(@"cloud.account.editor_popup_suppressed", @{
+            @"controller": NSStringFromClass(controller.class) ?: @""
+        });
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+        return;
+    }
     UIViewController *accountReplacement = nil;
     if ([self isKindOfClass:UIViewController.class]) {
         accountReplacement = AMCloudSyncReplacementForNativeAccountPresentation(
             (UIViewController *)self, controller);
     }
     if (accountReplacement) {
-        if (AMEditorPerformanceIsEditorActive()) {
-            // 编辑器打开工程时 AM 原生偶尔会触发一次后台账号弹窗，此时直接静默拦截，绝不闪跳用户页。
+        if (AMEditorPerformanceIsEditorActiveOrEntering()) {
             amproj_logCriticalEvent(@"cloud.account.editor_popup_suppressed", @{
                 @"controller": NSStringFromClass(controller.class) ?: @""
             });

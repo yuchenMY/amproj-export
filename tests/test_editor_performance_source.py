@@ -42,6 +42,28 @@ class EditorPerformanceContractTests(unittest.TestCase):
         self.assertIn("UIModalPresentationOverFullScreen", EXPORT_SRC)
         self.assertIn("AMEditorPerformanceIsEditorActive()", CLOUD_SRC)
 
+    def test_playback_smart_scale_and_account_popup_suppression(self):
+        for token in (
+            "AMEditorPerfEnterPlaybackScaleIfSafe",
+            "AMEditorPerfBaseScalesForInstruction",
+            "kAMInstrBaseScaleAssocKey",
+            "kAMPlaybackRenderScaleHi",
+            "gBypassCacheForNextRefresh",
+            "aspectChanged",
+            "renderCostMS",
+            "kAMCacheMaxBytesMemWarn",
+            "AMEditorPerformanceMarkEditorEntering",
+            "AMEditorPerformanceIsEditorActiveOrEntering",
+        ):
+            self.assertIn(token, PERF_SRC)
+        for token in (
+            "kAMProjSuppressedEditorAccountNavKey",
+            "amproj_controllerContainsAccountOrNativeAccount",
+            "AMEditorPerformanceMarkEditorEntering()",
+            "AMEditorPerformanceIsEditorActiveOrEntering()",
+        ):
+            self.assertIn(token, EXPORT_SRC)
+
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
         self.assertIn("-framework Accelerate", MAKEFILE)
