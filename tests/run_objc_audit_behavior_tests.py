@@ -4277,7 +4277,7 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
         dispatch_semaphore_signal(bgDone2);
     });
     dispatch_semaphore_wait(bgDone2, DISPATCH_TIME_FOREVER);
-    drainMainRunLoop(0.12);
+    drainMainRunLoop(0.22);
     assert(player.seekTolCompCalls == retryBeforeC + 1);
     assert(player.rate >= 0.99f);
 
@@ -6037,7 +6037,11 @@ static void test_v18_p2_3_fp_transient_failure_recovers_when_deps_arrive_and_cap
 
     // 2) Dependency arrives in the SAME session -> re-binding item/comp succeeds in building FP!
     assert([[@"PNG_BYTES_READY" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:lateImgPath atomically:YES]);
-    [it setVideoComposition:comp];
+    AVMutableVideoComposition *compReady = [AVMutableVideoComposition videoComposition];
+    compReady.renderSize = CGSizeMake(1170, 1050);
+    compReady.frameDuration = CMTimeMake(1, 30);
+    compReady.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    [it setVideoComposition:compReady];
     drainMainRunLoop(0.03);
     dispatch_sync(gDiskCacheQueue, ^{});
     assert(gActiveProjectFingerprint.length == 64);
@@ -6075,7 +6079,11 @@ static void test_v18_p2_3_fp_transient_failure_recovers_when_deps_arrive_and_cap
     for (int i = 0; i < 10; i++) {
         drainMainRunLoop(0.02);
         dispatch_sync(gDiskCacheQueue, ^{});
-        [it2 setVideoComposition:comp2];
+        AVMutableVideoComposition *compRetry = [AVMutableVideoComposition videoComposition];
+        compRetry.renderSize = CGSizeMake(1170, 1050);
+        compRetry.frameDuration = CMTimeMake(1, 30);
+        compRetry.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+        [it2 setVideoComposition:compRetry];
     }
     drainMainRunLoop(0.03);
     dispatch_sync(gDiskCacheQueue, ^{});

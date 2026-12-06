@@ -314,6 +314,7 @@ static BOOL gSessionSnapshotRestored = NO;
 static BOOL gSessionFingerprintResolveScheduled = NO;
 static uint64_t gSessionFingerprintAttemptSeq = 0;
 static int gSessionFingerprintRetryCount = 0;
+static CFTimeInterval gLastFingerprintFailAt = 0.0;
 static const int kAMMaxFingerprintAttemptsPerSession = 6;
 static BOOL gSessionCurrentItemIsPlaceholder = NO;
 static BOOL gSessionHasHydratedRealItem = NO;
@@ -2686,6 +2687,7 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                     gActiveProjectAVTrackPaths = nil;
                     gParkedCacheSnapshot = nil;
                     gSessionFingerprintResolveScheduled = NO;
+                    gLastFingerprintFailAt = CACurrentMediaTime();
                 }
                 os_unfair_lock_unlock(&gCacheLock);
                 AMEditorPerfTraceEvent(@"cache.fp_skip", reason ?: @"unknown");
@@ -5219,6 +5221,7 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gSessionFingerprintResolveScheduled = NO;
         gSessionFingerprintAttemptSeq++;
         gSessionFingerprintRetryCount = 0;
+        gLastFingerprintFailAt = 0.0;
         gSessionCurrentItemIsPlaceholder = NO;
         gSessionHasHydratedRealItem = NO;
         gSessionPlaceholderDur = 0.0;
@@ -5397,6 +5400,7 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gSessionFingerprintResolveScheduled = NO;
         gSessionFingerprintAttemptSeq++;
         gSessionFingerprintRetryCount = 0;
+        gLastFingerprintFailAt = 0.0;
         gSessionCurrentItemIsPlaceholder = NO;
         gSessionHasHydratedRealItem = NO;
         gSessionPlaceholderDur = 0.0;
@@ -5520,7 +5524,8 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             gActiveProjectFingerprint == nil &&
             !gSessionFingerprintResolveScheduled &&
             !gSessionEditedSinceBaseline &&
-            gSessionFingerprintRetryCount < kAMMaxFingerprintAttemptsPerSession) {
+            gSessionFingerprintRetryCount < kAMMaxFingerprintAttemptsPerSession &&
+            ((CACurrentMediaTime() - gLastFingerprintFailAt) >= 0.15)) {
             gSessionFingerprintResolveScheduled = YES;
             gSessionFingerprintRetryCount++;
             retryAttemptSeq = ++gSessionFingerprintAttemptSeq;
