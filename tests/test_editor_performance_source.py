@@ -254,6 +254,12 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "metal.queue_ok",
             "metal.queue_fail",
             "mSync=",
+            "gSessionFingerprintAttemptSeq",
+            "kAMMaxFingerprintAttemptsPerSession",
+            "gSessionCurrentItemIsPlaceholder",
+            "gSessionHasHydratedRealItem",
+            "leavingPlaceholder",
+            "resetScheduledIfCurrentAttempt",
         ):
             self.assertIn(token, PERF_SRC)
         self.assertIn("-framework Metal", MAKEFILE)

@@ -312,6 +312,13 @@ static uint64_t gSessionBaseGeneration = 0;
 static BOOL gSessionEditedSinceBaseline = NO;
 static BOOL gSessionSnapshotRestored = NO;
 static BOOL gSessionFingerprintResolveScheduled = NO;
+static uint64_t gSessionFingerprintAttemptSeq = 0;
+static int gSessionFingerprintRetryCount = 0;
+static const int kAMMaxFingerprintAttemptsPerSession = 6;
+static BOOL gSessionCurrentItemIsPlaceholder = NO;
+static BOOL gSessionHasHydratedRealItem = NO;
+static double gSessionPlaceholderDur = 0.0;
+static CGSize gSessionPlaceholderSize = {0, 0};
 static BOOL gSessionCacheBarAttachLogged = NO;
 static BOOL gSessionCacheBarMissLogged = NO;
 static AMParkedFrameSnapshot *gParkedCacheSnapshot = nil;
@@ -589,6 +596,8 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                                                              UIViewController * _Nullable projectVC,
                                                              uint64_t sessionID,
                                                              uint64_t baseGen,
+                                                             uint64_t attemptSeq,
+                                                             uint64_t fgEpoch,
                                                              double fps,
                                                              double dur,
                                                              CGSize rsz);
@@ -2332,13 +2341,91 @@ static void AMEditorPerfDiscardAllPersistentSnapshotsForProject(NSString * _Null
 static void AMEditorPerfOnCloudPluginsStateChanged(void) {
     BOOL cloudValid = NO;
     NSString *newCloudDigest = AMEditorPerfComputeCloudEffectsIdentityDigest(&cloudValid);
+
+    os_unfair_lock_lock(&gCacheLock);
+    BOOL isFirstCloudBaseline = (gLastObservedCloudEffectsDigest == nil && cloudValid && newCloudDigest.length == 64);
+    BOOL isLaterCloudMutation = (!isFirstCloudBaseline &&
+                                 (!cloudValid || !newCloudDigest.length ||
+                                  ![gLastObservedCloudEffectsDigest isEqualToString:newCloudDigest]));
+    BOOL hasLiveEditorOrCache = atomic_load(&gEditorActive) || gFrameCache.count > 0 || gActiveProjectFingerprint != nil;
+    os_unfair_lock_unlock(&gCacheLock);
+
+    if (!isFirstCloudBaseline && !isLaterCloudMutation) {
+        return;
+    }
+    if (hasLiveEditorOrCache) {
+        AMEditorPerfCancelPreRender();
+        AMEditorPerfFlushPendingScrub();
+    }
+
+    BOOL firstActivation = NO;
     BOOL actuallyChanged = NO;
     BOOL clearLiveCache = NO;
+    BOOL needRescheduleFP = NO;
+    uint64_t clearedLiveCount = 0;
+    uint64_t reschedSid = 0;
+    uint64_t reschedBaseGen = 0;
+    uint64_t reschedAttemptSeq = 0;
+    uint64_t reschedFgEpoch = atomic_load(&gAppForegroundEpoch);
+    double reschedFPS = 30.0;
+    double reschedDur = 0.0;
+    CGSize reschedRsz = CGSizeZero;
 
     os_unfair_lock_lock(&gCacheLock);
     if (gLastObservedCloudEffectsDigest == nil && cloudValid && newCloudDigest.length == 64) {
-        // 进程冷启动首次恢复云端目录时仅记录基线，不误删磁盘上可能与该目录匹配的合法快照（读盘仍会严格校验 amfc_v2 全量指纹）
+        // [P2-1] 冷启动首次云目录激活：
+        // 1) 记录新云摘要基线，绝不误删磁盘上可能与该目录匹配的合法 snapshot_v2.bin（恢复仍严格校验 amfc_v2 全量指纹）；
+        // 2) 必须立即使当前会话中云激活前产生的旧/未验证实时帧失效（清空 gFrameCache 并推进 generation/preRenderToken），
+        //    防止旧帧跨首次云激活继续命中，并阻断旧 generation 异步编码/预渲染写入；
+        // 3) 不误设 gSessionEditedSinceBaseline=YES，若当前处于未编辑真实工程会话则以新 generation 触发受控 FP 核验恢复！
+        firstActivation = YES;
         gLastObservedCloudEffectsDigest = newCloudDigest;
+        if (gParkedCacheSnapshot && ![gParkedCacheSnapshot.cloudDigest isEqualToString:newCloudDigest]) {
+            gParkedCacheSnapshot = nil;
+        }
+        if (atomic_load(&gEditorActive) || gFrameCache.count > 0 || gActiveProjectFingerprint != nil) {
+            clearLiveCache = YES;
+            uint64_t ng = ++gCacheGenerationLocked;
+            uint64_t nt = ++gPreRenderCancelTokenLocked;
+            atomic_store(&gCacheGenerationFast, ng);
+            atomic_store(&gPreRenderCancelTokenFast, nt);
+            clearedLiveCount = gFrameCache.count;
+            [gFrameCache removeAllObjects];
+            gCacheBytesUsed = 0;
+            if (!gSessionEditedSinceBaseline) {
+                gSessionBaseGeneration = ng;
+            }
+            BOOL fpNeedsRefresh = (gActiveProjectFingerprint == nil ||
+                                   ![gActiveProjectCloudDigest isEqualToString:newCloudDigest]);
+            if (fpNeedsRefresh) {
+                gActiveProjectFingerprint = nil;
+                gActiveProjectXMLName = nil;
+                gActiveProjectXMLPath = nil;
+                gActiveProjectBaselineXMLHash = nil;
+                gActiveProjectCloudDigest = nil;
+                gActiveProjectRendererDigest = nil;
+                gActiveProjectDepDigest = nil;
+                gActiveProjectXMLDepsDigest = nil;
+                gActiveProjectDepPaths = nil;
+                gActiveProjectAVTrackPaths = nil;
+                gSessionSnapshotRestored = NO;
+                gSessionFingerprintResolveScheduled = NO;
+                if (atomic_load(&gEditorActive) && !atomic_load(&gExportActive) && atomic_load(&gAppInForeground) &&
+                    !gSessionEditedSinceBaseline && !gSessionCurrentItemIsPlaceholder &&
+                    gCachedDurationSec > 0.1 && gCachedRenderSize.width > 1.0 && gCachedRenderSize.height > 1.0 &&
+                    gSessionFingerprintRetryCount < kAMMaxFingerprintAttemptsPerSession) {
+                    gSessionFingerprintResolveScheduled = YES;
+                    gSessionFingerprintRetryCount++;
+                    reschedAttemptSeq = ++gSessionFingerprintAttemptSeq;
+                    reschedSid = gProjectSessionID;
+                    reschedBaseGen = ng;
+                    reschedFPS = gCachedFPS;
+                    reschedDur = gCachedDurationSec;
+                    reschedRsz = gCachedRenderSize;
+                    needRescheduleFP = YES;
+                }
+            }
+        }
     } else if (!cloudValid || !newCloudDigest.length ||
                ![gLastObservedCloudEffectsDigest isEqualToString:newCloudDigest]) {
         actuallyChanged = YES;
@@ -2351,6 +2438,30 @@ static void AMEditorPerfOnCloudPluginsStateChanged(void) {
     }
     os_unfair_lock_unlock(&gCacheLock);
 
+    if (firstActivation) {
+        if (clearLiveCache) {
+            if (clearedLiveCount > 0) {
+                atomic_fetch_add(&gStatInvalidatedFrames, clearedLiveCount);
+            }
+            atomic_fetch_add(&gStatCacheMutationSeq, 1);
+            AMEditorPerfUpdateCacheBarOnMain();
+        }
+        if (needRescheduleFP) {
+            os_unfair_lock_lock(&gLiveStateLock);
+            AVPlayerItem *liveItem = (gLiveBoundSessionID == reschedSid) ? gLivePlayerItem : nil;
+            AVVideoComposition *origComp = (gLiveBoundSessionID == reschedSid) ? gOrigVideoComp : nil;
+            UIViewController *editVC = (gActiveProjectSessionID == reschedSid) ? gActiveProjectEditVC : nil;
+            os_unfair_lock_unlock(&gLiveStateLock);
+            AMEditorPerfScheduleProjectFingerprintAndRestore(
+                liveItem, origComp, editVC, reschedSid, reschedBaseGen, reschedAttemptSeq, reschedFgEpoch,
+                reschedFPS, reschedDur, reschedRsz);
+        }
+        AMEditorPerfTraceEvent(@"cache.cloud_inv",
+                               [NSString stringWithFormat:@"ok=1 first=1 clear=%d cleared=%llu resched=%d",
+                                clearLiveCache ? 1 : 0, (unsigned long long)clearedLiveCount, needRescheduleFP ? 1 : 0]);
+        return;
+    }
+
     if (!actuallyChanged) return;
     if (clearLiveCache) {
         AMEditorPerfCancelPreRender();
@@ -2358,7 +2469,7 @@ static void AMEditorPerfOnCloudPluginsStateChanged(void) {
     }
     AMEditorPerfDiscardAllPersistentSnapshotsForProject(nil, nil);
     AMEditorPerfTraceEvent(@"cache.cloud_inv",
-                           [NSString stringWithFormat:@"ok=%d clear=%d", cloudValid ? 1 : 0, clearLiveCache ? 1 : 0]);
+                           [NSString stringWithFormat:@"ok=%d first=0 clear=%d", cloudValid ? 1 : 0, clearLiveCache ? 1 : 0]);
 }
 
 static NSUInteger AMEditorPerfApplyRestoredSnapshotLocked(AMParkedFrameSnapshot *snap,
@@ -2522,24 +2633,47 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                                                              UIViewController * _Nullable projectVC,
                                                              uint64_t sessionID,
                                                              uint64_t baseGen,
+                                                             uint64_t attemptSeq,
+                                                             uint64_t fgEpoch,
                                                              double fps,
                                                              double dur,
                                                              CGSize rsz) {
-    if (!item || !vc || sessionID == 0 || dur <= kAMStartupPlaceholderMaxDur ||
+    // [P2-3] 受控尝试序号保护：仅当会话与尝试序号仍匹配当前会话时，早退或暂时失败才安全复位 scheduled 标志，
+    // 既允许依赖就绪后同会话恢复建 FP，又彻底杜绝旧异步任务误复位新会话标志！
+    void (^resetScheduledIfCurrentAttempt)(void) = ^{
+        os_unfair_lock_lock(&gCacheLock);
+        if (gProjectSessionID == sessionID &&
+            gSessionFingerprintAttemptSeq == attemptSeq &&
+            gActiveProjectFingerprint == nil) {
+            gSessionFingerprintResolveScheduled = NO;
+        }
+        os_unfair_lock_unlock(&gCacheLock);
+    };
+
+    if (!item || !vc || sessionID == 0 || dur <= 0.1 ||
         rsz.width <= 1.0 || rsz.height <= 1.0 || !gDiskCacheQueue) {
+        resetScheduledIfCurrentAttempt();
         return;
     }
     AVAsset *asset = item.asset;
-    if (!asset) return;
+    if (!asset) {
+        resetScheduledIfCurrentAttempt();
+        return;
+    }
 
     void (^dispatchResolve)(NSSet<NSString *> *visibleTitles) = ^(NSSet<NSString *> *visibleTitles) {
         dispatch_async(gDiskCacheQueue, ^{
-            if (sessionID != atomic_load(&gProjectSessionIDFast) || !atomic_load(&gEditorActive) || atomic_load(&gExportActive)) {
+            if (sessionID != atomic_load(&gProjectSessionIDFast) ||
+                fgEpoch != atomic_load(&gAppForegroundEpoch) ||
+                !atomic_load(&gAppInForeground) ||
+                !atomic_load(&gEditorActive) ||
+                atomic_load(&gExportActive)) {
+                resetScheduledIfCurrentAttempt();
                 return;
             }
             void (^failClosed)(NSString *) = ^(NSString *reason) {
                 os_unfair_lock_lock(&gCacheLock);
-                if (gProjectSessionID == sessionID) {
+                if (gProjectSessionID == sessionID && gSessionFingerprintAttemptSeq == attemptSeq) {
                     gActiveProjectFingerprint = nil;
                     gActiveProjectXMLName = nil;
                     gActiveProjectXMLPath = nil;
@@ -2551,6 +2685,7 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                     gActiveProjectDepPaths = nil;
                     gActiveProjectAVTrackPaths = nil;
                     gParkedCacheSnapshot = nil;
+                    gSessionFingerprintResolveScheduled = NO;
                 }
                 os_unfair_lock_unlock(&gCacheLock);
                 AMEditorPerfTraceEvent(@"cache.fp_skip", reason ?: @"unknown");
@@ -2742,11 +2877,17 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
 
             NSUInteger restoredFromRam = 0;
             BOOL needDiskTry = NO;
+            BOOL committedFP = NO;
             os_unfair_lock_lock(&gCacheLock);
             if (gLastObservedCloudEffectsDigest == nil) {
                 gLastObservedCloudEffectsDigest = cloudDigest;
             }
-            if (gProjectSessionID == sessionID) {
+            if (gProjectSessionID == sessionID &&
+                gSessionFingerprintAttemptSeq == attemptSeq &&
+                gCacheGenerationLocked == baseGen &&
+                !gSessionEditedSinceBaseline &&
+                atomic_load(&gAppForegroundEpoch) == fgEpoch) {
+                committedFP = YES;
                 gActiveProjectFingerprint = fp;
                 gActiveProjectXMLName = xmlName;
                 gActiveProjectXMLPath = xmlPath;
@@ -2772,6 +2913,10 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                 }
             }
             os_unfair_lock_unlock(&gCacheLock);
+            if (!committedFP) {
+                resetScheduledIfCurrentAttempt();
+                return;
+            }
 
             AMEditorPerfTraceEvent(@"cache.fp_ok",
                                    [NSString stringWithFormat:@"xml=%@ deps=%lu fx=%lu fp=%@",
@@ -2835,9 +2980,9 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
 
 static BOOL AMEditorPerfIsStartupPlaceholderSession(void) {
     os_unfair_lock_lock(&gCacheLock);
-    double dur = gCachedDurationSec;
+    BOOL isPH = gSessionCurrentItemIsPlaceholder;
     os_unfair_lock_unlock(&gCacheLock);
-    return (dur > 0.0 && dur <= kAMStartupPlaceholderMaxDur);
+    return isPH;
 }
 
 static void AMEditorPerfSetAuditMetalQueueOverride(id<MTLCommandQueue> _Nullable queue, BOOL forceFailClosed) {
@@ -4501,13 +4646,14 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
             ? (kAMPreRenderMemCeil - 80ULL * 1024ULL * 1024ULL) : kAMPreRenderMemCeil;
         if (AMEditorPerfMemoryFootprintBytes() > memCeil) return;
 
+        if (AMEditorPerfIsStartupPlaceholderSession()) return;
         AVAsset *asset = item.asset;
         if (!asset) return;
         double durationSec = CMTimeGetSeconds(item.duration);
-        if (!isfinite(durationSec) || durationSec <= kAMStartupPlaceholderMaxDur) {
+        if (!isfinite(durationSec) || durationSec <= 0.1) {
             durationSec = CMTimeGetSeconds(asset.duration);
         }
-        if (!isfinite(durationSec) || durationSec <= kAMStartupPlaceholderMaxDur) return;
+        if (!isfinite(durationSec) || durationSec <= 0.1) return;
 
         CMTime fd = origComp.frameDuration;
         double fps = (CMTIME_IS_VALID(fd) && fd.value > 0 && fd.timescale > 0)
@@ -5071,6 +5217,12 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gSessionEditedSinceBaseline = NO;
         gSessionSnapshotRestored = NO;
         gSessionFingerprintResolveScheduled = NO;
+        gSessionFingerprintAttemptSeq++;
+        gSessionFingerprintRetryCount = 0;
+        gSessionCurrentItemIsPlaceholder = NO;
+        gSessionHasHydratedRealItem = NO;
+        gSessionPlaceholderDur = 0.0;
+        gSessionPlaceholderSize = CGSizeZero;
         gSessionCacheBarAttachLogged = NO;
         gSessionCacheBarMissLogged = NO;
         atomic_store(&gSessionCacheBarDrawLogged, false);
@@ -5243,6 +5395,12 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gSessionEditedSinceBaseline = NO;
         gSessionSnapshotRestored = NO;
         gSessionFingerprintResolveScheduled = NO;
+        gSessionFingerprintAttemptSeq++;
+        gSessionFingerprintRetryCount = 0;
+        gSessionCurrentItemIsPlaceholder = NO;
+        gSessionHasHydratedRealItem = NO;
+        gSessionPlaceholderDur = 0.0;
+        gSessionPlaceholderSize = CGSizeZero;
         gSessionCacheBarAttachLogged = NO;
         gSessionCacheBarMissLogged = NO;
         atomic_store(&gSessionCacheBarDrawLogged, false);
@@ -5344,7 +5502,46 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
                              !gDraftModeActive && !gPendingRestoreFull &&
                              ((CACurrentMediaTime() - gLastExplicitEditAt) >= 0.75));
     if (sameAlreadyBound && !isInternal) {
+        UIViewController *sameVCForFP = gActiveProjectEditVC;
         os_unfair_lock_unlock(&gLiveStateLock);
+        // [P2-3] 若先前因依赖暂未就绪导致 FP fail-closed 并复位了 scheduled 标志，
+        // 再次绑定同一 item/comp 时在有界重试上限内允许重新解析 FP！
+        BOOL needRetryFP = NO;
+        uint64_t retryBaseGen = 0;
+        uint64_t retryAttemptSeq = 0;
+        double retryFPS = 30.0;
+        double retryDur = 0.0;
+        CGSize retryRsz = CGSizeZero;
+        os_unfair_lock_lock(&gCacheLock);
+        if (gProjectSessionID == sessionID &&
+            !gSessionCurrentItemIsPlaceholder &&
+            gCachedDurationSec > 0.1 &&
+            gCachedRenderSize.width > 1.0 && gCachedRenderSize.height > 1.0 &&
+            gActiveProjectFingerprint == nil &&
+            !gSessionFingerprintResolveScheduled &&
+            !gSessionEditedSinceBaseline &&
+            gSessionFingerprintRetryCount < kAMMaxFingerprintAttemptsPerSession) {
+            gSessionFingerprintResolveScheduled = YES;
+            gSessionFingerprintRetryCount++;
+            retryAttemptSeq = ++gSessionFingerprintAttemptSeq;
+            retryBaseGen = gCacheGenerationLocked;
+            retryFPS = gCachedFPS;
+            retryDur = gCachedDurationSec;
+            retryRsz = gCachedRenderSize;
+            needRetryFP = YES;
+        }
+        os_unfair_lock_unlock(&gCacheLock);
+        if (needRetryFP && atomic_load(&gEditorActive) && !atomic_load(&gExportActive) && atomic_load(&gAppInForeground)) {
+            AMEditorPerfScheduleProjectFingerprintAndRestore(
+                item, vc, sameVCForFP, sessionID, retryBaseGen, retryAttemptSeq,
+                atomic_load(&gAppForegroundEpoch), retryFPS, retryDur, retryRsz);
+        } else if (needRetryFP) {
+            os_unfair_lock_lock(&gCacheLock);
+            if (gProjectSessionID == sessionID && gSessionFingerprintAttemptSeq == retryAttemptSeq && gActiveProjectFingerprint == nil) {
+                gSessionFingerprintResolveScheduled = NO;
+            }
+            os_unfair_lock_unlock(&gCacheLock);
+        }
         return;
     }
 
@@ -5441,41 +5638,66 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             AMEditorPerfPrewarmInstructionBases(vc);
         }
 
+        BOOL hasMediaTracks = (item.asset.tracks.count > 0);
         os_unfair_lock_lock(&gCacheLock);
         if (gProjectSessionID != sessionID) {
             os_unfair_lock_unlock(&gCacheLock);
             return;
         }
         BOOL recentExplicitEdit = (CACurrentMediaTime() - gLastExplicitEditAt) < 0.75;
-        // v17: Build 865 进工程首帧会先绑定 0.17s (5 帧) 空占位项，100~300ms 后才换入真实工程时长/画幅。
-        // 将占位项 -> 真实工程的首次装填识别为 initialPlaceholderHydration，绝不误判为 durChanged/aspectChanged 编辑，
-        // 也不在 <= 0.25s 占位项上提前锁死指纹解析！
-        BOOL initialPlaceholderHydration = (gCachedDurationSec > 0.0 &&
-                                            gCachedDurationSec <= kAMStartupPlaceholderMaxDur &&
-                                            dur > 0.35 &&
+        // [P2-2] 彻底解耦「是否是启动空占位项」与「是否足够长可持久快照」：
+        // Build 865 进工程首帧会连续绑定 1~2 次相同参数的 <=0.25s 无轨空占位项（0.17s 16:9）；
+        // 只要切入任意真实工程（含 0.30s 短真实工程或不同画幅/带轨短工程），都视为离开占位态并无条件清空全部占位帧，
+        // 同时绝不将真实短工程误判为占位项或屏蔽其后续画幅/时长编辑检测！
+        BOOL matchesPlaceholderShape = (dur > 0.0 && dur <= kAMStartupPlaceholderMaxDur && !hasMediaTracks);
+        BOOL isPlaceholderItem = NO;
+        if (!gSessionHasHydratedRealItem && matchesPlaceholderShape) {
+            if (sessionJustBound || !gSessionCurrentItemIsPlaceholder) {
+                isPlaceholderItem = YES;
+            } else {
+                BOOL sameDur = (gSessionPlaceholderDur > 0.0 && fabs(dur - gSessionPlaceholderDur) <= 0.03);
+                BOOL sameAspect = (gSessionPlaceholderSize.width > 1 && gSessionPlaceholderSize.height > 1 &&
+                                   rsz.width > 1 && rsz.height > 1 &&
+                                   fabs((gSessionPlaceholderSize.width / gSessionPlaceholderSize.height) - (rsz.width / rsz.height)) <= 0.02);
+                isPlaceholderItem = (sameDur && sameAspect);
+            }
+        }
+        BOOL leavingPlaceholder = (gSessionCurrentItemIsPlaceholder && !isPlaceholderItem);
+        BOOL initialPlaceholderHydration = (leavingPlaceholder &&
                                             gActiveProjectFingerprint == nil &&
                                             !gSessionEditedSinceBaseline &&
                                             !recentExplicitEdit);
         BOOL aspectChanged = NO;
-        if (!initialPlaceholderHydration &&
-            gCachedDurationSec > kAMStartupPlaceholderMaxDur &&
+        if (!leavingPlaceholder &&
+            !isPlaceholderItem &&
+            gSessionHasHydratedRealItem &&
             gCachedRenderSize.width > 1 && gCachedRenderSize.height > 1 &&
             rsz.width > 1 && rsz.height > 1) {
             double oldAspect = gCachedRenderSize.width / gCachedRenderSize.height;
             double newAspect = rsz.width / rsz.height;
             aspectChanged = (fabs(oldAspect - newAspect) > 0.05);
         }
-        BOOL durChanged = (!initialPlaceholderHydration &&
-                           gCachedDurationSec > kAMStartupPlaceholderMaxDur &&
-                           dur > 0.1 &&
+        BOOL durChanged = (!leavingPlaceholder &&
+                           !isPlaceholderItem &&
+                           gSessionHasHydratedRealItem &&
+                           gCachedDurationSec > 0.05 &&
+                           dur > 0.05 &&
                            fabs(gCachedDurationSec - dur) > 0.35);
         gCachedFPS = fps;
         if (dur > 0.05) gCachedDurationSec = dur;
         if (rsz.width > 1 && rsz.height > 1) gCachedRenderSize = rsz;
+        if (isPlaceholderItem) {
+            gSessionCurrentItemIsPlaceholder = YES;
+            if (gSessionPlaceholderDur <= 0.0 && dur > 0.0) gSessionPlaceholderDur = dur;
+            if (gSessionPlaceholderSize.width <= 1 && rsz.width > 1 && rsz.height > 1) gSessionPlaceholderSize = rsz;
+        } else if (dur > 0.05) {
+            gSessionCurrentItemIsPlaceholder = NO;
+            gSessionHasHydratedRealItem = YES;
+        }
         if (recentExplicitEdit || aspectChanged || durChanged) {
             gSessionEditedSinceBaseline = YES;
         }
-        BOOL shouldClear = (sessionJustBound || initialPlaceholderHydration || aspectChanged || durChanged || recentExplicitEdit);
+        BOOL shouldClear = (sessionJustBound || leavingPlaceholder || aspectChanged || durChanged || recentExplicitEdit);
         uint64_t clearedCount = 0;
         if (shouldClear) {
             uint64_t ng = ++gCacheGenerationLocked;
@@ -5489,13 +5711,18 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             [gFrameCache removeAllObjects];
             gCacheBytesUsed = 0;
         }
-        BOOL needFingerprintResolve = (dur > kAMStartupPlaceholderMaxDur &&
+        BOOL needFingerprintResolve = (!isPlaceholderItem &&
+                                       dur > 0.1 &&
                                        rsz.width > 1.0 && rsz.height > 1.0 &&
                                        gActiveProjectFingerprint == nil &&
                                        !gSessionFingerprintResolveScheduled &&
-                                       !gSessionEditedSinceBaseline);
+                                       !gSessionEditedSinceBaseline &&
+                                       gSessionFingerprintRetryCount < kAMMaxFingerprintAttemptsPerSession);
+        uint64_t attemptSeqForFP = 0;
         if (needFingerprintResolve) {
             gSessionFingerprintResolveScheduled = YES;
+            gSessionFingerprintRetryCount++;
+            attemptSeqForFP = ++gSessionFingerprintAttemptSeq;
         }
         uint64_t baseGenForFP = gCacheGenerationLocked;
         os_unfair_lock_unlock(&gCacheLock);
@@ -5513,7 +5740,15 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             AMEditorPerfRequestScale(carryPlayScale, YES);
         }
         if (needFingerprintResolve && atomic_load(&gEditorActive) && !atomic_load(&gExportActive) && atomic_load(&gAppInForeground)) {
-            AMEditorPerfScheduleProjectFingerprintAndRestore(item, vc, activeVCForFP, sessionID, baseGenForFP, fps, dur, rsz);
+            AMEditorPerfScheduleProjectFingerprintAndRestore(
+                item, vc, activeVCForFP, sessionID, baseGenForFP, attemptSeqForFP,
+                atomic_load(&gAppForegroundEpoch), fps, dur, rsz);
+        } else if (needFingerprintResolve) {
+            os_unfair_lock_lock(&gCacheLock);
+            if (gProjectSessionID == sessionID && gSessionFingerprintAttemptSeq == attemptSeqForFP && gActiveProjectFingerprint == nil) {
+                gSessionFingerprintResolveScheduled = NO;
+            }
+            os_unfair_lock_unlock(&gCacheLock);
         }
         if (atomic_load(&gEditorActive) && !atomic_load(&gExportActive) && atomic_load(&gAppInForeground) &&
             !suppressIdlePreRender) {
