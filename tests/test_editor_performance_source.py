@@ -201,7 +201,7 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfReadSnapshotFromDiskMatchingFingerprint",
             "AMFC0002",
             "AMFCEND2",
-            "AMEditorPerformance v18 installed (Build 865)",
+            "AMEditorPerformance v19 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
         # Ensure AVURLAsset safe-hook never touches AVAsset base class
@@ -265,6 +265,30 @@ class EditorPerformanceContractTests(unittest.TestCase):
         self.assertIn("-framework Metal", MAKEFILE)
         self.assertIn("-framework IOSurface", MAKEFILE)
         self.assertIn("-framework ImageIO", MAKEFILE)
+
+    def test_v19_codex_p2_dual_queue_placeholder_budget_and_gesture_guards(self):
+        for token in (
+            "AMCompositorMetalBinding",
+            "kAMCompositorMetalBindingKey",
+            "AMEditorPerfProbeCompositorMetalQueueResolved",
+            "AMEditorPerfEncodeAndStorePixelBufferForCompositor",
+            "kAMProjectAuthoritativeXMLPathKey",
+            "hooked_ProjectEditVC_viewDidLoad",
+            "hooked_NSFileManager_fileExistsAtPath",
+            "AMEditorPerfAuthoritativeXMLPathForProjectVC",
+            "AMEditorPerfAssetHasRealMediaSegments",
+            "AMEditorPerfPreviewViewIsActivelyEditing",
+            "AMEditorPerfInvalidateFullAfterStructuralEdit",
+            "gLastFullExplicitEditAt",
+            "gLastScopedExplicitEditAt",
+            "forwardWindowBytes",
+            "stopReason = @\"budget\"",
+            "reason=auth_mismatch",
+        ):
+            self.assertIn(token, PERF_SRC)
+        # Codex P2: viewport aspect tie-breaker MUST NOT exist in FP resolver!
+        self.assertNotIn("aspectFiltered", PERF_SRC)
+        self.assertNotIn("targetAspect", PERF_SRC)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)

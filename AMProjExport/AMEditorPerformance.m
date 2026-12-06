@@ -78,7 +78,17 @@ static uint64_t AMEditorPerfMemoryFootprintBytes(void) {
 @implementation AMCachedPreviewFrame
 @end
 
-// MARK: - 渲染请求关联票据（捕获发起瞬间的版本与纪元快照）
+// MARK: - 渲染请求关联票据（捕获发起瞬间的版本、纪元与生产合成器 Metal 队列快照）
+
+@interface AMCompositorMetalBinding : NSObject
+@property (nonatomic, assign) int mode; // 0=unknown, 1=metal, -1=cpu/fallback
+@property (nonatomic, weak, nullable) id<MTLCommandQueue> queue;
+@property (nonatomic, weak, nullable) id<MTLDevice> device;
+@property (nonatomic, copy, nullable) NSString *implName;
+@end
+
+@implementation AMCompositorMetalBinding
+@end
 
 @interface AMPreviewRequestTag : NSObject
 @property (nonatomic, assign) uint64_t sessionID;
@@ -91,6 +101,9 @@ static uint64_t AMEditorPerfMemoryFootprintBytes(void) {
 @property (nonatomic, assign) BOOL isDraft;
 @property (nonatomic, assign) BOOL isPreRender;
 @property (nonatomic, assign) BOOL tracksOrigInstr;
+@property (nonatomic, strong, nullable) id<MTLCommandQueue> metalQueue;
+@property (nonatomic, strong, nullable) id<MTLDevice> metalDevice;
+@property (nonatomic, assign) int metalMode;
 @end
 
 @implementation AMPreviewRequestTag
@@ -144,6 +157,9 @@ static const void *kAMRequestIngressTicketKey = &kAMRequestIngressTicketKey;
 static const void *kAMTimelineCacheBarAssocKey = &kAMTimelineCacheBarAssocKey;
 static const void *kAMInstrBaseScaleAssocKey = &kAMInstrBaseScaleAssocKey;
 static const void *kAMObjectOwnerSessionAssocKey = &kAMObjectOwnerSessionAssocKey;
+static const void *kAMCompositorMetalBindingKey = &kAMCompositorMetalBindingKey;
+static const void *kAMProjectAuthoritativeXMLPathKey = &kAMProjectAuthoritativeXMLPathKey;
+static const void *kAMProjectAuthXMLShortDurKey = &kAMProjectAuthXMLShortDurKey;
 static _Atomic BOOL gSessionCacheBarDrawLogged = false;
 static void AMEditorPerfTraceEvent(NSString *eventName, NSString * _Nullable extraDetail);
 
@@ -334,7 +350,7 @@ static _Atomic uint64_t gStatRestoredFrames = 0;
 static _Atomic uint64_t gStatMetalSyncBlits = 0;
 static _Atomic uint64_t gStatMetalSyncDrops = 0;
 
-// v18: AMCompositorMetal 命令队列同步与私有只读回传池（gMetalPoolLock 为叶锁，绝不嵌套 gCacheLock/gLiveStateLock）
+// v18/v19: AMCompositorMetal 按合成器实例绑定命令队列同步与私有只读回传池（gMetalPoolLock 为叶锁，绝不嵌套 gCacheLock/gLiveStateLock）
 static os_unfair_lock gMetalPoolLock = OS_UNFAIR_LOCK_INIT;
 static __weak id<MTLCommandQueue> gCompositorMetalQueue = nil;
 static __weak id<MTLDevice> gCompositorMetalDevice = nil;
@@ -344,7 +360,12 @@ static BOOL gAuditForceMetalFailClosed = NO;
 static _Atomic int gDetectedMetalCompositor = 0; // 0=unknown, 1=metal, -1=cpu/fallback
 static _Atomic BOOL gMetalQueueBindLogged = false;
 static _Atomic BOOL gMetalQueueFailLogged = false;
+static uintptr_t gMetalLoggedQueuePtrs[8] = {0};
+static NSUInteger gMetalLoggedQueueCount = 0;
 static NSMutableArray<id<MTLBuffer>> *gMetalReadbackPool = nil;
+
+// v19: ProjectEditVC.viewDidLoad 权威工程 XML 路径同步捕获槽（仅在 viewDidLoad 当前线程栈内有效，其余路径单次 TLS 零开销跳过）
+static _Thread_local void *tCapturedProjectXMLPathsPtr = NULL;
 
 // v18: 默认关闭零开销的可控同帧像素对比与单特性旁路诊断探针（仅 /Library/Caches/AMProjExport.frameaudit 存在时激活）
 static _Atomic BOOL gFrameAuditEnabled = false;
@@ -425,6 +446,10 @@ static inline NSProcessInfoThermalState AMEditorPerfCurrentThermalState(void) {
 static CFTimeInterval gEditorEnteringAt = 0;
 static CFTimeInterval gLastInteractionAt = 0;
 static CFTimeInterval gLastExplicitEditAt = 0;
+static CFTimeInterval gLastFullExplicitEditAt = 0;
+static CFTimeInterval gLastScopedExplicitEditAt = 0;
+static double gLastScopedEditStartSec = 0.0;
+static double gLastScopedEditEndSec = 0.0;
 static CFTimeInterval gLastScrollAt = 0;
 static CFTimeInterval gLastScrubSeekAt = 0;
 static CFTimeInterval gLastTimeScaleRedrawAt = 0;
@@ -474,6 +499,10 @@ static const uint32_t kAMDiskSnapshotMaxFrames = 2000;
 static CGFloat gLastScrollOffsetX = 0;
 static CGPoint gPreviewTouchStartPt = {0, 0};
 static BOOL gPreviewTouchMovedInvalidateSent = NO;
+static BOOL gPreviewGestureActiveEdit = NO;
+static ptrdiff_t gPreviewTouchModeOffset = -1;
+static ptrdiff_t gPreviewUndoBatchOffset = -1;
+static BOOL gPreviewIvarOffsetsResolved = NO;
 static CFTimeInterval gLastPerfLogAt = 0;
 static uint64_t gDraftRestoreSeq = 0;
 static uint64_t gPreRenderScheduleSeq = 0;
@@ -523,8 +552,11 @@ static const float    kAMPlayScaleLow         = 0.50f;                      // �
 
 // MARK: - 原始方法指针
 
+static void (*orig_ProjectEditVC_viewDidLoad)(id, SEL) = NULL;
 static void (*orig_ProjectEditVC_viewWillAppear)(id, SEL, BOOL) = NULL;
 static void (*orig_ProjectEditVC_viewDidDisappear)(id, SEL, BOOL) = NULL;
+static BOOL (*orig_NSFileManager_fileExistsAtPath)(id, SEL, NSString *) = NULL;
+static BOOL (*orig_NSFileManager_fileExistsAtPathIsDir)(id, SEL, NSString *, BOOL *) = NULL;
 static void (*orig_EditingPanelVC_viewWillAppear)(id, SEL, BOOL) = NULL;
 static void (*orig_EditingPanelVC_viewDidDisappear)(id, SEL, BOOL) = NULL;
 static void (*orig_ShareVC_viewWillAppear)(id, SEL, BOOL) = NULL;
@@ -619,8 +651,15 @@ static BOOL AMEditorPerfVerifyBaselineDependenciesStillMatch(NSString * _Nullabl
                                                              NSDictionary<NSString *, NSString *> * _Nullable avTrackPaths);
 static void AMEditorPerfSafeHook(Class cls, SEL sel, IMP replacement, IMP *origOut);
 static void hooked_AMCompositor_startRequest(id self, SEL _cmd, AVAsynchronousVideoCompositionRequest *request);
+static void AMEditorPerfProbeCompositorMetalQueueResolved(id _Nullable compositor,
+                                                          id<MTLCommandQueue> __autoreleasing * _Nullable queueOut,
+                                                          id<MTLDevice> __autoreleasing * _Nullable deviceOut,
+                                                          int * _Nullable modeOut);
 static void AMEditorPerfProbeCompositorMetalQueue(id _Nullable compositor);
 static void AMEditorPerfClearMetalReadbackPool(void);
+static NSString * _Nullable AMEditorPerfAuthoritativeXMLPathForProjectVC(UIViewController * _Nullable vc);
+static BOOL AMEditorPerfAssetHasRealMediaSegments(AVAsset * _Nullable asset);
+static BOOL AMEditorPerfAuthoritativeXMLMatchesShortDuration(UIViewController * _Nullable vc, double dur);
 static void AMEditorPerfReloadFrameAuditConfig(void);
 static void AMEditorPerfDumpBGRAForAuditIfNeeded(NSString *tag, uint64_t sessionID, int64_t frameIndex,
                                                  const uint8_t *bytes, size_t width, size_t height,
@@ -842,12 +881,50 @@ static void AMEditorPerfEvictLockedToBudget(uint64_t budget) {
     if (gCacheBytesUsed <= budget || !gFrameCache.count) return;
     double fps = (gCachedFPS > 1.0) ? gCachedFPS : 30.0;
     int64_t playheadFrame = llround(MAX(0.0, gLastKnownPlayheadSec) * fps);
+    const int64_t kForwardProtectFrames = 210; // 保护播放头前向 7s 窗口，防止预渲染/回放自淘汰片头
+    const int64_t kScrubCushionFrames = 30;    // 保护播放头后方 1s 回拖缓冲
+    const int64_t kHeadAnchorFrames = 90;      // 保护工程片头 3s 锚点，抑制二遍重播 LRU 连锁抖动
     NSArray<AMCachedPreviewFrame *> *all = [gFrameCache.allValues sortedArrayUsingComparator:^NSComparisonResult(AMCachedPreviewFrame *a, AMCachedPreviewFrame *b) {
+        int64_t af = a.frameIndex;
+        int64_t bf = b.frameIndex;
+        BOOL aInFwd = (af >= playheadFrame && af <= playheadFrame + kForwardProtectFrames);
+        BOOL bInFwd = (bf >= playheadFrame && bf <= playheadFrame + kForwardProtectFrames);
+        BOOL aInCushionOrHead = (!aInFwd && ((af >= playheadFrame - kScrubCushionFrames && af < playheadFrame) ||
+                                             (af >= 0 && af < kHeadAnchorFrames)));
+        BOOL bInCushionOrHead = (!bInFwd && ((bf >= playheadFrame - kScrubCushionFrames && bf < playheadFrame) ||
+                                             (bf >= 0 && bf < kHeadAnchorFrames)));
+        int aTier = aInFwd ? 2 : (aInCushionOrHead ? 1 : 0);
+        int bTier = bInFwd ? 2 : (bInCushionOrHead ? 1 : 0);
+        if (aTier != bTier) return (aTier < bTier) ? NSOrderedAscending : NSOrderedDescending;
+
+        if (aTier == 2) {
+            // 保护窗口内万一超预算（如内存告警收缩）：严格先淘汰离播放头最远的前方帧，最后才动 playheadFrame 本身！
+            if (af != bf) return (af > bf) ? NSOrderedAscending : NSOrderedDescending;
+            return NSOrderedSame;
+        }
+        if (aTier == 1) {
+            // 锚点/回拖区优先保重帧与靠近 0 帧的片头
+            BOOL aHeavy = (a.renderCostMS >= 22.0f);
+            BOOL bHeavy = (b.renderCostMS >= 22.0f);
+            if (aHeavy != bHeavy) return aHeavy ? NSOrderedDescending : NSOrderedAscending;
+            if (a.lastUseSeq != b.lastUseSeq) return (a.lastUseSeq < b.lastUseSeq) ? NSOrderedAscending : NSOrderedDescending;
+            return (af > bf) ? NSOrderedAscending : ((af < bf) ? NSOrderedDescending : NSOrderedSame);
+        }
+        // Tier 0：窗口外的历史已播中段或超前帧。优先淘汰非重帧、距离下一次循环最远的刚播过帧（MRU-behind，抗 Belady 抖动）。
         BOOL aHeavy = (a.renderCostMS >= 22.0f);
         BOOL bHeavy = (b.renderCostMS >= 22.0f);
         if (aHeavy != bHeavy) return aHeavy ? NSOrderedDescending : NSOrderedAscending;
-        int64_t aDist = llabs(a.frameIndex - playheadFrame);
-        int64_t bDist = llabs(b.frameIndex - playheadFrame);
+        BOOL aBehind = (af < playheadFrame);
+        BOOL bBehind = (bf < playheadFrame);
+        if (aBehind && bBehind) {
+            // 都在播放头后方且不在片头锚点内：先淘汰离当前播放头更近（离下次从 0 重播最远）的已播帧
+            if (af != bf) return (af > bf) ? NSOrderedAscending : NSOrderedDescending;
+        } else if (!aBehind && !bBehind) {
+            // 都在前方窗口之外：先淘汰最远的
+            if (af != bf) return (af > bf) ? NSOrderedAscending : NSOrderedDescending;
+        }
+        int64_t aDist = llabs(af - playheadFrame);
+        int64_t bDist = llabs(bf - playheadFrame);
         double aScore = (double)a.lastUseSeq - (double)aDist * 0.30 + (double)a.renderCostMS * 4.0;
         double bScore = (double)b.lastUseSeq - (double)bDist * 0.30 + (double)b.renderCostMS * 4.0;
         if (aScore < bScore) return NSOrderedAscending;
@@ -1967,6 +2044,120 @@ static void AMEditorPerfCollectVisibleTextsFromView(UIView * _Nullable view,
     }
 }
 
+static BOOL AMEditorPerfAssetHasRealMediaSegments(AVAsset * _Nullable asset) {
+    if (!asset || ![asset respondsToSelector:@selector(tracks)]) return NO;
+    NSArray *tracks = ((id (*)(id, SEL))objc_msgSend)(asset, @selector(tracks));
+    if (![tracks isKindOfClass:NSArray.class] || !tracks.count) return NO;
+    for (id tr in tracks) {
+        if (!tr || ![tr respondsToSelector:@selector(segments)]) continue;
+        NSArray *segs = ((id (*)(id, SEL))objc_msgSend)(tr, @selector(segments));
+        if (![segs isKindOfClass:NSArray.class]) continue;
+        for (id seg in segs) {
+            if (!seg) continue;
+            BOOL isEmpty = NO;
+            if ([seg respondsToSelector:@selector(isEmpty)]) {
+                isEmpty = ((BOOL (*)(id, SEL))objc_msgSend)(seg, @selector(isEmpty));
+            }
+            if (isEmpty) continue;
+            NSURL *srcURL = nil;
+            if ([seg respondsToSelector:@selector(sourceURL)]) {
+                id u = ((id (*)(id, SEL))objc_msgSend)(seg, @selector(sourceURL));
+                if ([u isKindOfClass:NSURL.class]) srcURL = (NSURL *)u;
+            }
+            if (!srcURL) continue;
+            if (!srcURL.isFileURL || !srcURL.path.length) {
+                return YES;
+            }
+            NSString *baseName = srcURL.lastPathComponent ?: @"";
+            NSString *low = baseName.lowercaseString;
+            if (baseName.length < 6 ||
+                [low containsString:@"blank"] ||
+                [low containsString:@"silence"] ||
+                [low containsString:@"empty"]) {
+                continue;
+            }
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *AMEditorPerfCanonicalDirPath(NSString * _Nullable dir) {
+    if (!dir.length) return @"";
+    NSString *p = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
+    while (p.length > 1 && [p hasSuffix:@"/"]) {
+        p = [p substringToIndex:p.length - 1];
+    }
+    return p ?: @"";
+}
+
+static void AMEditorPerfMaybeRecordProjectXMLPathDuringLoad(NSString * _Nullable path) {
+    void *slot = tCapturedProjectXMLPathsPtr;
+    if (__builtin_expect(slot == NULL, 1)) return;
+    if (![path isKindOfClass:NSString.class] || path.length < 5) return;
+    if (![path.pathExtension.lowercaseString isEqualToString:@"xml"]) return;
+    // 防重入保护：标准化与符号链接解析期间暂时清空 TLS 槽
+    tCapturedProjectXMLPathsPtr = NULL;
+    @try {
+        NSString *libDir = AMEditorPerfProjectLibraryDir();
+        if (!libDir.length) return;
+        NSString *stdPath = [path stringByStandardizingPath];
+        NSString *canonParent = AMEditorPerfCanonicalDirPath([stdPath stringByDeletingLastPathComponent]);
+        NSString *canonLib = AMEditorPerfCanonicalDirPath(libDir);
+        if (!canonParent.length || !canonLib.length || ![canonParent isEqualToString:canonLib]) return;
+        NSString *canonFull = [canonLib stringByAppendingPathComponent:stdPath.lastPathComponent];
+        NSMutableOrderedSet<NSString *> *captured = (__bridge NSMutableOrderedSet<NSString *> *)slot;
+        [captured addObject:canonFull];
+    } @finally {
+        tCapturedProjectXMLPathsPtr = slot;
+    }
+}
+
+static NSString * _Nullable AMEditorPerfAuthoritativeXMLPathForProjectVC(UIViewController * _Nullable vc) {
+    if (!vc) return nil;
+    NSString *rawPath = objc_getAssociatedObject(vc, kAMProjectAuthoritativeXMLPathKey);
+    if (![rawPath isKindOfClass:NSString.class] || !rawPath.length) {
+        SEL testSel = NSSelectorFromString(@"am_authoritativeProjectXMLPath");
+        if (testSel && [vc respondsToSelector:testSel]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(vc, testSel);
+            if ([v isKindOfClass:NSString.class]) rawPath = (NSString *)v;
+        }
+    }
+    if (![rawPath isKindOfClass:NSString.class] || !rawPath.length) return nil;
+    if (![rawPath.pathExtension.lowercaseString isEqualToString:@"xml"]) return nil;
+    NSString *libDir = AMEditorPerfProjectLibraryDir();
+    if (!libDir.length) return nil;
+    NSString *stdPath = [rawPath stringByStandardizingPath];
+    NSString *canonParent = AMEditorPerfCanonicalDirPath([stdPath stringByDeletingLastPathComponent]);
+    NSString *canonLib = AMEditorPerfCanonicalDirPath(libDir);
+    if (!canonParent.length || !canonLib.length || ![canonParent isEqualToString:canonLib]) return nil;
+    return [canonLib stringByAppendingPathComponent:stdPath.lastPathComponent];
+}
+
+static BOOL AMEditorPerfAuthoritativeXMLMatchesShortDuration(UIViewController * _Nullable vc, double dur) {
+    if (!vc || dur <= 0.0 || dur > kAMStartupPlaceholderMaxDur) return NO;
+    NSNumber *cachedDur = objc_getAssociatedObject(vc, kAMProjectAuthXMLShortDurKey);
+    if (cachedDur) {
+        double d = cachedDur.doubleValue;
+        return (d > 0.0 && d <= kAMStartupPlaceholderMaxDur + 0.05 && fabs(d - dur) <= 0.05);
+    }
+    NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(vc);
+    if (!authPath.length) return NO;
+    double parsedDur = -1.0;
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:authPath];
+    if (fh) {
+        NSData *prefix = [fh readDataOfLength:4096];
+        [fh closeFile];
+        double xw = 0, xh = 0, xfps = 0, xtt = 0;
+        NSString *xtitle = nil;
+        if (AMEditorPerfParseSceneHeaderFromPrefix(prefix, &xw, &xh, &xfps, &xtt, &xtitle) && xtt > 0.0) {
+            parsedDur = xtt / 1000.0;
+        }
+    }
+    objc_setAssociatedObject(vc, kAMProjectAuthXMLShortDurKey, @(parsedDur), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return (parsedDur > 0.0 && parsedDur <= kAMStartupPlaceholderMaxDur + 0.05 && fabs(parsedDur - dur) <= 0.05);
+}
+
 static NSString * _Nullable AMEditorPerfBuildCompStructureDigestWithCache(
     AVAsset * _Nullable asset,
     double fps,
@@ -2662,7 +2853,7 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
         return;
     }
 
-    void (^dispatchResolve)(NSSet<NSString *> *visibleTitles) = ^(NSSet<NSString *> *visibleTitles) {
+    void (^dispatchResolve)(NSSet<NSString *> *visibleTitles, NSString * _Nullable authXMLPath) = ^(NSSet<NSString *> *visibleTitles, NSString * _Nullable authXMLPath) {
         dispatch_async(gDiskCacheQueue, ^{
             if (sessionID != atomic_load(&gProjectSessionIDFast) ||
                 fgEpoch != atomic_load(&gAppForegroundEpoch) ||
@@ -2711,125 +2902,164 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             }
 
             NSFileManager *fm = NSFileManager.defaultManager;
-            NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:libDir error:nil];
-            if (!entries.count) {
-                failClosed(@"reason=empty_lib_dir");
-                return;
-            }
+            NSDictionary *winner = nil;
+            BOOL usedAuthIdentity = NO;
 
-            // v18 根因修复：Build 865 SceneComp (0x10021b528..0x10021c704) 将预览 AVVideoComposition.renderSize
-            // 按竖屏预览视口 previewViewSize 比例扩展（含画布外边距），与 XML 画布 width/height（16:9 / 4:3）并不相同！
-            // 因此初筛绝不能用 vc.renderSize 宽高比硬淘汰 XML，而是以 fps + dur 初筛、mediaNames 强匹配、
-            // 无音视频工程标题校验以及多候选 visibleTitles / 宽高比 tie-breaker 严格唯一消歧（不唯一一律 fail-closed）。
-            double targetAspect = rsz.width / rsz.height;
-            NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
-            NSUInteger scanned = 0;
-
-            for (NSString *name in entries) {
-                if (scanned >= 256) break;
-                if (![name.pathExtension.lowercaseString isEqualToString:@"xml"]) continue;
-                NSString *fullPath = [libDir stringByAppendingPathComponent:name];
+            // v19 (Codex P2 根治)：优先使用 ProjectEditVC.viewDidLoad 权威捕获的唯一工程 XML 路径。
+            // 若编辑器对象已提供权威路径但校验不通过，严格 fail-closed，绝不降级扫盘猜错工程；
+            // 同时彻底移除用非画布预览视口 rsz 宽高比裁决多候选 XML 的 tie-breaker，无法可靠唯一识别一律 fail-closed！
+            if (authXMLPath.length > 0) {
+                NSString *stdAuthPath = [authXMLPath stringByStandardizingPath];
+                NSString *canonParent = AMEditorPerfCanonicalDirPath([stdAuthPath stringByDeletingLastPathComponent]);
+                NSString *canonLib = AMEditorPerfCanonicalDirPath(libDir);
+                NSString *resolvedAuthPath = (canonParent.length && [canonParent isEqualToString:canonLib])
+                    ? [canonLib stringByAppendingPathComponent:stdAuthPath.lastPathComponent] : nil;
                 BOOL isDir = NO;
-                if (![fm fileExistsAtPath:fullPath isDirectory:&isDir] || isDir) continue;
-                NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
-                unsigned long long sz = [attrs[NSFileSize] unsignedLongLongValue];
-                if (sz < 64 || sz > 16 * 1024 * 1024) continue;
-                scanned++;
-
-                NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:fullPath];
-                if (!fh) continue;
-                NSData *prefix = [fh readDataOfLength:4096];
-                [fh closeFile];
-
-                double xw = 0, xh = 0, xfps = 0, xtt = 0;
-                NSString *xtitle = nil;
-                if (!AMEditorPerfParseSceneHeaderFromPrefix(prefix, &xw, &xh, &xfps, &xtt, &xtitle)) {
-                    continue;
-                }
-                if (fabs(xfps - fps) > 1.0) continue;
-                if (fabs((xtt / 1000.0) - dur) > 0.18) continue;
-
-                [candidates addObject:@{
-                    @"name": name,
-                    @"path": fullPath,
-                    @"title": xtitle ?: @"",
-                    @"aspect": @(xw / xh)
-                }];
-            }
-
-            // 若有真实音视频媒体文件名，要求全部命中 XML 全文（40 位 SHA-1 媒体名强锁定，消除同参数工程误判）
-            NSMutableArray<NSDictionary *> *matched = [NSMutableArray array];
-            for (NSDictionary *cand in candidates) {
-                NSData *fullData = [NSData dataWithContentsOfFile:cand[@"path"] options:NSDataReadingMappedIfSafe error:nil];
-                if (!fullData.length) continue;
-                BOOL allMediaHit = YES;
-                for (NSString *mName in mediaNames) {
-                    NSData *needle = [mName dataUsingEncoding:NSUTF8StringEncoding];
-                    if (needle.length && [fullData rangeOfData:needle options:0 range:NSMakeRange(0, fullData.length)].location == NSNotFound) {
-                        allMediaHit = NO;
-                        break;
+                BOOL pathValid = resolvedAuthPath.length > 0 &&
+                                 [resolvedAuthPath.pathExtension.lowercaseString isEqualToString:@"xml"] &&
+                                 [fm fileExistsAtPath:resolvedAuthPath isDirectory:&isDir] && !isDir;
+                if (pathValid) {
+                    NSDictionary *attrs = [fm attributesOfItemAtPath:resolvedAuthPath error:nil];
+                    unsigned long long sz = [attrs[NSFileSize] unsignedLongLongValue];
+                    if (sz >= 64 && sz <= 16 * 1024 * 1024) {
+                        NSData *fullData = [NSData dataWithContentsOfFile:resolvedAuthPath options:NSDataReadingMappedIfSafe error:nil];
+                        if (fullData.length >= 64) {
+                            NSData *prefix = (fullData.length > 4096) ? [fullData subdataWithRange:NSMakeRange(0, 4096)] : fullData;
+                            double xw = 0, xh = 0, xfps = 0, xtt = 0;
+                            NSString *xtitle = nil;
+                            if (AMEditorPerfParseSceneHeaderFromPrefix(prefix, &xw, &xh, &xfps, &xtt, &xtitle) &&
+                                fabs(xfps - fps) <= 1.0 &&
+                                fabs((xtt / 1000.0) - dur) <= 0.18) {
+                                BOOL allMediaHit = YES;
+                                for (NSString *mName in mediaNames) {
+                                    NSData *needle = [mName dataUsingEncoding:NSUTF8StringEncoding];
+                                    if (needle.length && [fullData rangeOfData:needle options:0 range:NSMakeRange(0, fullData.length)].location == NSNotFound) {
+                                        allMediaHit = NO;
+                                        break;
+                                    }
+                                }
+                                if (allMediaHit) {
+                                    winner = @{
+                                        @"name": resolvedAuthPath.lastPathComponent ?: @"",
+                                        @"path": resolvedAuthPath,
+                                        @"title": xtitle ?: @"",
+                                        @"data": fullData
+                                    };
+                                    usedAuthIdentity = YES;
+                                }
+                            }
+                        }
                     }
                 }
-                if (allMediaHit) {
-                    [matched addObject:@{
-                        @"name": cand[@"name"],
-                        @"path": cand[@"path"],
-                        @"title": cand[@"title"],
-                        @"aspect": cand[@"aspect"],
-                        @"data": fullData
+                if (!winner) {
+                    failClosed([NSString stringWithFormat:@"reason=auth_mismatch xml=%@ media=%lu rsz=%.0fx%.0f fps=%.1f dur=%.2f",
+                                stdAuthPath.lastPathComponent ?: @"?",
+                                (unsigned long)mediaNames.count,
+                                (double)rsz.width, (double)rsz.height, fps, dur]);
+                    return;
+                }
+            } else {
+                NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:libDir error:nil];
+                if (!entries.count) {
+                    failClosed(@"reason=empty_lib_dir");
+                    return;
+                }
+
+                NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+                NSUInteger scanned = 0;
+
+                for (NSString *name in entries) {
+                    if (scanned >= 256) break;
+                    if (![name.pathExtension.lowercaseString isEqualToString:@"xml"]) continue;
+                    NSString *fullPath = [libDir stringByAppendingPathComponent:name];
+                    BOOL isDir = NO;
+                    if (![fm fileExistsAtPath:fullPath isDirectory:&isDir] || isDir) continue;
+                    NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+                    unsigned long long sz = [attrs[NSFileSize] unsignedLongLongValue];
+                    if (sz < 64 || sz > 16 * 1024 * 1024) continue;
+                    scanned++;
+
+                    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:fullPath];
+                    if (!fh) continue;
+                    NSData *prefix = [fh readDataOfLength:4096];
+                    [fh closeFile];
+
+                    double xw = 0, xh = 0, xfps = 0, xtt = 0;
+                    NSString *xtitle = nil;
+                    if (!AMEditorPerfParseSceneHeaderFromPrefix(prefix, &xw, &xh, &xfps, &xtt, &xtitle)) {
+                        continue;
+                    }
+                    if (fabs(xfps - fps) > 1.0) continue;
+                    if (fabs((xtt / 1000.0) - dur) > 0.18) continue;
+
+                    [candidates addObject:@{
+                        @"name": name,
+                        @"path": fullPath,
+                        @"title": xtitle ?: @""
                     }];
                 }
-            }
 
-            // 无音视频轨的纯矢量/图片工程：若界面已读到可见标题，要求候选非空标题匹配可见标题（防误绑定未落盘新工程）
-            if (mediaNames.count == 0 && matched.count >= 1 && visibleTitles.count > 0) {
-                NSMutableArray<NSDictionary *> *titleChecked = [NSMutableArray array];
-                for (NSDictionary *m in matched) {
-                    NSString *t = [m[@"title"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                    if (t.length && [visibleTitles containsObject:t]) {
-                        [titleChecked addObject:m];
+                // 若有真实音视频媒体文件名，要求全部命中 XML 全文（40 位 SHA-1 媒体名强锁定）
+                NSMutableArray<NSDictionary *> *matched = [NSMutableArray array];
+                for (NSDictionary *cand in candidates) {
+                    NSData *fullData = [NSData dataWithContentsOfFile:cand[@"path"] options:NSDataReadingMappedIfSafe error:nil];
+                    if (!fullData.length) continue;
+                    BOOL allMediaHit = YES;
+                    for (NSString *mName in mediaNames) {
+                        NSData *needle = [mName dataUsingEncoding:NSUTF8StringEncoding];
+                        if (needle.length && [fullData rangeOfData:needle options:0 range:NSMakeRange(0, fullData.length)].location == NSNotFound) {
+                            allMediaHit = NO;
+                            break;
+                        }
+                    }
+                    if (allMediaHit) {
+                        [matched addObject:@{
+                            @"name": cand[@"name"],
+                            @"path": cand[@"path"],
+                            @"title": cand[@"title"],
+                            @"data": fullData
+                        }];
                     }
                 }
-                matched = titleChecked;
-            }
 
-            // 若仍有 >= 2 候选（例如同模板复制工程），优先用可见标题唯一消歧，其次用画幅宽高比作 tie-breaker
-            if (matched.count > 1 && visibleTitles.count > 0) {
-                NSMutableArray<NSDictionary *> *titleFiltered = [NSMutableArray array];
-                for (NSDictionary *m in matched) {
-                    NSString *t = [m[@"title"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                    if (t.length && [visibleTitles containsObject:t]) {
-                        [titleFiltered addObject:m];
+                // 无音视频轨的纯矢量/图片工程：若界面已读到可见标题，要求候选非空标题匹配可见标题（防误绑定未落盘新工程）
+                if (mediaNames.count == 0 && matched.count >= 1 && visibleTitles.count > 0) {
+                    NSMutableArray<NSDictionary *> *titleChecked = [NSMutableArray array];
+                    for (NSDictionary *m in matched) {
+                        NSString *t = [m[@"title"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                        if (t.length && [visibleTitles containsObject:t]) {
+                            [titleChecked addObject:m];
+                        }
+                    }
+                    matched = titleChecked;
+                }
+
+                // 若仍有 >= 2 候选，仅允许用可靠可见标题唯一消歧；绝不使用非画布预览视口 rsz 宽高比作 tie-breaker！
+                if (matched.count > 1 && visibleTitles.count > 0) {
+                    NSMutableArray<NSDictionary *> *titleFiltered = [NSMutableArray array];
+                    for (NSDictionary *m in matched) {
+                        NSString *t = [m[@"title"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                        if (t.length && [visibleTitles containsObject:t]) {
+                            [titleFiltered addObject:m];
+                        }
+                    }
+                    if (titleFiltered.count == 1) {
+                        matched = titleFiltered;
                     }
                 }
-                if (titleFiltered.count == 1) {
-                    matched = titleFiltered;
+
+                if (matched.count != 1) {
+                    failClosed([NSString stringWithFormat:@"reason=%@ raw=%lu cands=%lu media=%lu rsz=%.0fx%.0f fps=%.1f dur=%.2f",
+                                matched.count == 0 ? @"no_match" : @"ambiguous",
+                                (unsigned long)candidates.count,
+                                (unsigned long)matched.count,
+                                (unsigned long)mediaNames.count,
+                                (double)rsz.width, (double)rsz.height, fps, dur]);
+                    return;
                 }
-            }
-            if (matched.count > 1) {
-                NSMutableArray<NSDictionary *> *aspectFiltered = [NSMutableArray array];
-                for (NSDictionary *m in matched) {
-                    double xa = [m[@"aspect"] doubleValue];
-                    if (fabs(xa - targetAspect) <= 0.04) {
-                        [aspectFiltered addObject:m];
-                    }
-                }
-                if (aspectFiltered.count == 1) {
-                    matched = aspectFiltered;
-                }
+                winner = matched.firstObject;
             }
 
-            if (matched.count != 1) {
-                failClosed([NSString stringWithFormat:@"reason=%@ raw=%lu cands=%lu media=%lu rsz=%.0fx%.0f fps=%.1f dur=%.2f",
-                            matched.count == 0 ? @"no_match" : @"ambiguous",
-                            (unsigned long)candidates.count,
-                            (unsigned long)matched.count,
-                            (unsigned long)mediaNames.count,
-                            (double)rsz.width, (double)rsz.height, fps, dur]);
-                return;
-            }
-
-            NSDictionary *winner = matched.firstObject;
             NSString *xmlName = winner[@"name"];
             NSString *xmlPath = winner[@"path"];
             NSData *xmlData = winner[@"data"];
@@ -2921,8 +3151,9 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             }
 
             AMEditorPerfTraceEvent(@"cache.fp_ok",
-                                   [NSString stringWithFormat:@"xml=%@ deps=%lu fx=%lu fp=%@",
+                                   [NSString stringWithFormat:@"xml=%@ auth=%d deps=%lu fx=%lu fp=%@",
                                     xmlName.length > 8 ? [xmlName substringToIndex:8] : xmlName,
+                                    usedAuthIdentity ? 1 : 0,
                                     (unsigned long)resolvedDepPaths.count,
                                     (unsigned long)effectCount,
                                     [fp substringToIndex:12]]);
@@ -2962,7 +3193,8 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
         if (projectVC.viewIfLoaded) {
             AMEditorPerfCollectVisibleTextsFromView(projectVC.viewIfLoaded, 0, titles);
         }
-        dispatchResolve(titles);
+        NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(projectVC);
+        dispatchResolve(titles, authPath);
     } else if (projectVC) {
         __weak UIViewController *weakVC = projectVC;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2971,10 +3203,11 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             if (vcStrong && vcStrong.viewIfLoaded) {
                 AMEditorPerfCollectVisibleTextsFromView(vcStrong.viewIfLoaded, 0, titles);
             }
-            dispatchResolve(titles);
+            NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(vcStrong);
+            dispatchResolve(titles, authPath);
         });
     } else {
-        dispatchResolve([NSSet set]);
+        dispatchResolve([NSSet set], nil);
     }
 }
 
@@ -3005,6 +3238,8 @@ static void AMEditorPerfClearAuditMetalQueueOverride(void) {
     gAuditForceMetalFailClosed = NO;
     gCompositorMetalQueue = nil;
     gCompositorMetalDevice = nil;
+    gMetalLoggedQueueCount = 0;
+    memset(gMetalLoggedQueuePtrs, 0, sizeof(gMetalLoggedQueuePtrs));
     [gMetalReadbackPool removeAllObjects];
     os_unfair_lock_unlock(&gMetalPoolLock);
     atomic_store(&gDetectedMetalCompositor, 0);
@@ -3047,18 +3282,54 @@ static void AMEditorPerfReturnMetalReadbackBuffer(id<MTLBuffer> _Nullable buf) {
 
 // 纯 C ObjC-Runtime 安全探测 Build 865 AMCompositor.compImpl (+0x8, Swift class-bound existential)
 // -> _TtC12AlightMotion17AMCompositorMetal (纯 Swift 根类 SwiftObject) -> commandQueue (+0x18)。
-// 绝不对纯 Swift 根类发送 NSObject 消息；对真实 AlightMotion 合成器若未能拿到队列严格保持 Metal 态 (1) 触发 fail-closed！
-static void AMEditorPerfProbeCompositorMetalQueue(id _Nullable compositor) {
-    if (!compositor) return;
-    if (gAuditMetalQueueOverrideSet) return;
+// v19 (Codex 多合成器队列实证修复)：Build 865 每个 AMCompositorMetal 实例均独立调用 newCommandQueue，
+// live 播放与 AVAssetImageGenerator 预渲染分属不同实例与队列！因此按 compositor 实例逐一绑定精确队列，
+// 绝不跨合成器借用其他实例队列；任一 Metal/AlightMotion 合成器拿不到自身队列时严格 fail-closed！
+static void AMEditorPerfProbeCompositorMetalQueueResolved(id _Nullable compositor,
+                                                          id<MTLCommandQueue> __autoreleasing * _Nullable queueOut,
+                                                          id<MTLDevice> __autoreleasing * _Nullable deviceOut,
+                                                          int * _Nullable modeOut) {
+    if (queueOut) *queueOut = nil;
+    if (deviceOut) *deviceOut = nil;
+    if (modeOut) *modeOut = 0;
 
-    int curMode = atomic_load(&gDetectedMetalCompositor);
-    if (curMode == 1) {
-        os_unfair_lock_lock(&gMetalPoolLock);
-        BOOL hasQ = (gCompositorMetalQueue != nil && gCompositorMetalDevice != nil);
-        os_unfair_lock_unlock(&gMetalPoolLock);
-        if (hasQ) return;
-    } else if (curMode == -1) {
+    os_unfair_lock_lock(&gMetalPoolLock);
+    BOOL forceFailClosed = gAuditForceMetalFailClosed;
+    BOOL overrideSet = gAuditMetalQueueOverrideSet;
+    id<MTLCommandQueue> overrideQ = gAuditMetalQueueOverride;
+    os_unfair_lock_unlock(&gMetalPoolLock);
+
+    if (forceFailClosed) {
+        if (modeOut) *modeOut = 1;
+        return;
+    }
+    if (overrideSet) {
+        if (queueOut) *queueOut = overrideQ;
+        if (deviceOut) *deviceOut = overrideQ ? overrideQ.device : nil;
+        if (modeOut) *modeOut = overrideQ ? 1 : -1;
+        return;
+    }
+    if (!compositor) {
+        if (modeOut) *modeOut = atomic_load(&gDetectedMetalCompositor);
+        return;
+    }
+
+    // 1) 优先读取当前 compositor 实例已缓存的专属绑定（仅当其专属队列仍存活或已确认为 Fallback/CPU 时直接复用）
+    os_unfair_lock_lock(&gMetalPoolLock);
+    AMCompositorMetalBinding *existing = objc_getAssociatedObject(compositor, kAMCompositorMetalBindingKey);
+    id<MTLCommandQueue> existingQ = existing ? existing.queue : nil;
+    id<MTLDevice> existingDev = existing ? existing.device : nil;
+    int existingMode = existing ? existing.mode : 0;
+    os_unfair_lock_unlock(&gMetalPoolLock);
+
+    if (existingMode == 1 && existingQ && existingDev) {
+        if (queueOut) *queueOut = existingQ;
+        if (deviceOut) *deviceOut = existingDev;
+        if (modeOut) *modeOut = 1;
+        return;
+    }
+    if (existingMode == -1) {
+        if (modeOut) *modeOut = -1;
         return;
     }
 
@@ -3082,11 +3353,21 @@ static void AMEditorPerfProbeCompositorMetalQueue(id _Nullable compositor) {
     if (!implPtr) {
         if (isAlightCompositor) {
             atomic_store(&gDetectedMetalCompositor, 1);
+            if (modeOut) *modeOut = 1;
             if (!atomic_exchange(&gMetalQueueFailLogged, true)) {
-                AMEditorPerfTraceEvent(@"metal.queue_fail", @"reason=no_impl");
+                AMEditorPerfTraceEvent(@"metal.queue_fail",
+                                       [NSString stringWithFormat:@"reason=no_impl comp=%p", (__bridge const void *)compositor]);
             }
         } else {
-            atomic_store(&gDetectedMetalCompositor, -1);
+            AMCompositorMetalBinding *fb = [[AMCompositorMetalBinding alloc] init];
+            fb.mode = -1;
+            os_unfair_lock_lock(&gMetalPoolLock);
+            objc_setAssociatedObject(compositor, kAMCompositorMetalBindingKey, fb, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            os_unfair_lock_unlock(&gMetalPoolLock);
+            if (atomic_load(&gDetectedMetalCompositor) == 0) {
+                atomic_store(&gDetectedMetalCompositor, -1);
+            }
+            if (modeOut) *modeOut = -1;
         }
         return;
     }
@@ -3098,19 +3379,31 @@ static void AMEditorPerfProbeCompositorMetalQueue(id _Nullable compositor) {
 
     if (!isMetalImpl) {
         if (isFallbackImpl || !isAlightCompositor) {
-            atomic_store(&gDetectedMetalCompositor, -1);
+            AMCompositorMetalBinding *fb = [[AMCompositorMetalBinding alloc] init];
+            fb.mode = -1;
+            fb.implName = implName ? [NSString stringWithUTF8String:implName] : @"";
+            os_unfair_lock_lock(&gMetalPoolLock);
+            objc_setAssociatedObject(compositor, kAMCompositorMetalBindingKey, fb, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            os_unfair_lock_unlock(&gMetalPoolLock);
+            if (atomic_load(&gDetectedMetalCompositor) == 0) {
+                atomic_store(&gDetectedMetalCompositor, -1);
+            }
+            if (modeOut) *modeOut = -1;
         } else {
             atomic_store(&gDetectedMetalCompositor, 1);
+            if (modeOut) *modeOut = 1;
             if (!atomic_exchange(&gMetalQueueFailLogged, true)) {
                 AMEditorPerfTraceEvent(@"metal.queue_fail",
-                                       [NSString stringWithFormat:@"reason=unknown_impl cls=%s", implName ?: "?"]);
+                                       [NSString stringWithFormat:@"reason=unknown_impl cls=%s comp=%p",
+                                        implName ?: "?", (__bridge const void *)compositor]);
             }
         }
         return;
     }
 
-    // 确认是 AMCompositorMetal：立刻锁定模式为 1，从此绝不回退未同步 CPU 锁读！
+    // 确认是 AMCompositorMetal：立刻锁定当前实例与全局模式为 Metal (1)，绝不回退未同步 CPU 锁读！
     atomic_store(&gDetectedMetalCompositor, 1);
+    if (modeOut) *modeOut = 1;
 
     id<MTLCommandQueue> foundQueue = nil;
     for (Class c = implCls; c != Nil && !foundQueue; c = class_getSuperclass(c)) {
@@ -3131,21 +3424,56 @@ static void AMEditorPerfProbeCompositorMetalQueue(id _Nullable compositor) {
     }
 
     if (foundQueue && foundQueue.device) {
+        AMCompositorMetalBinding *bind = [[AMCompositorMetalBinding alloc] init];
+        bind.mode = 1;
+        bind.queue = foundQueue;
+        bind.device = foundQueue.device;
+        bind.implName = implName ? [NSString stringWithUTF8String:implName] : @"";
+
+        BOOL shouldLogQueue = NO;
+        NSUInteger qIdx = 0;
+        uintptr_t qAddr = (uintptr_t)(__bridge const void *)foundQueue;
         os_unfair_lock_lock(&gMetalPoolLock);
+        objc_setAssociatedObject(compositor, kAMCompositorMetalBindingKey, bind, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         gCompositorMetalQueue = foundQueue;
         gCompositorMetalDevice = foundQueue.device;
+        BOOL alreadySeen = NO;
+        for (NSUInteger i = 0; i < gMetalLoggedQueueCount; i++) {
+            if (gMetalLoggedQueuePtrs[i] == qAddr) {
+                alreadySeen = YES;
+                qIdx = i + 1;
+                break;
+            }
+        }
+        if (!alreadySeen && gMetalLoggedQueueCount < 8) {
+            gMetalLoggedQueuePtrs[gMetalLoggedQueueCount++] = qAddr;
+            qIdx = gMetalLoggedQueueCount;
+            shouldLogQueue = YES;
+        }
         os_unfair_lock_unlock(&gMetalPoolLock);
-        if (!atomic_exchange(&gMetalQueueBindLogged, true)) {
+
+        if (queueOut) *queueOut = foundQueue;
+        if (deviceOut) *deviceOut = foundQueue.device;
+        if (shouldLogQueue) {
+            atomic_store(&gMetalQueueBindLogged, true);
             AMEditorPerfTraceEvent(@"metal.queue_ok",
-                                   [NSString stringWithFormat:@"impl=%s dev=%@",
-                                    implName ?: "?", foundQueue.device.name ?: @"?"]);
+                                   [NSString stringWithFormat:@"impl=%s dev=%@ comp=%p q=%p qIdx=%lu",
+                                    implName ?: "?", foundQueue.device.name ?: @"?",
+                                    (__bridge const void *)compositor,
+                                    (__bridge const void *)foundQueue,
+                                    (unsigned long)qIdx]);
         }
     } else {
         if (!atomic_exchange(&gMetalQueueFailLogged, true)) {
             AMEditorPerfTraceEvent(@"metal.queue_fail",
-                                   [NSString stringWithFormat:@"reason=no_queue impl=%s", implName ?: "?"]);
+                                   [NSString stringWithFormat:@"reason=no_queue impl=%s comp=%p",
+                                    implName ?: "?", (__bridge const void *)compositor]);
         }
     }
+}
+
+static void AMEditorPerfProbeCompositorMetalQueue(id _Nullable compositor) {
+    AMEditorPerfProbeCompositorMetalQueueResolved(compositor, NULL, NULL, NULL);
 }
 
 static void AMEditorPerfReloadFrameAuditConfig(void) {
@@ -3471,15 +3799,19 @@ static void AMEditorPerfCompressAndCommitBGRAOnEncodeQueue(const uint8_t *srcBas
         entry, sessionID, generation, preRenderToken, foregroundEpoch, fromPreRender, budget);
 }
 
-static void AMEditorPerfEncodeAndStorePixelBufferWithQuality(CVPixelBufferRef pixelBuffer,
-                                                             uint64_t sessionID,
-                                                             int64_t frameIndex,
-                                                             uint64_t generation,
-                                                             uint64_t preRenderToken,
-                                                             uint64_t foregroundEpoch,
-                                                             BOOL fromPreRender,
-                                                             float renderCostMS,
-                                                             BOOL isDraftQuality) {
+static void AMEditorPerfEncodeAndStorePixelBufferForCompositor(CVPixelBufferRef pixelBuffer,
+                                                               uint64_t sessionID,
+                                                               int64_t frameIndex,
+                                                               uint64_t generation,
+                                                               uint64_t preRenderToken,
+                                                               uint64_t foregroundEpoch,
+                                                               BOOL fromPreRender,
+                                                               float renderCostMS,
+                                                               BOOL isDraftQuality,
+                                                               BOOL hasExplicitMetalBinding,
+                                                               id<MTLCommandQueue> _Nullable explicitMetalQueue,
+                                                               id<MTLDevice> _Nullable explicitMetalDevice,
+                                                               int explicitMetalMode) {
     if (!pixelBuffer || !gEncodeQueue) return;
     if (CVPixelBufferGetPixelFormatType(pixelBuffer) != kCVPixelFormatType_32BGRA) return;
     if (AMEditorPerfIsStartupPlaceholderSession()) return;
@@ -3509,13 +3841,24 @@ static void AMEditorPerfEncodeAndStorePixelBufferWithQuality(CVPixelBufferRef pi
     float currentScaleFactor = isDraftQuality ? gActiveScaledFactor : 1.0f;
     os_unfair_lock_unlock(&gLiveStateLock);
 
-    os_unfair_lock_lock(&gMetalPoolLock);
-    BOOL forceFailClosed = gAuditForceMetalFailClosed;
-    id<MTLCommandQueue> metalQueue = forceFailClosed ? nil : (gAuditMetalQueueOverrideSet ? gAuditMetalQueueOverride : gCompositorMetalQueue);
-    id<MTLDevice> metalDevice = forceFailClosed ? nil : (metalQueue ? metalQueue.device : gCompositorMetalDevice);
-    os_unfair_lock_unlock(&gMetalPoolLock);
+    id<MTLCommandQueue> metalQueue = nil;
+    id<MTLDevice> metalDevice = nil;
+    int metalMode = 0;
+    BOOL forceFailClosed = NO;
 
-    int metalMode = atomic_load(&gDetectedMetalCompositor);
+    os_unfair_lock_lock(&gMetalPoolLock);
+    forceFailClosed = gAuditForceMetalFailClosed;
+    if (hasExplicitMetalBinding) {
+        // v19: 严格仅使用生产该帧的 compositor 所绑定的专属 Metal 队列，绝不借用其他合成器的全局队列！
+        metalMode = forceFailClosed ? 1 : explicitMetalMode;
+        metalQueue = forceFailClosed ? nil : explicitMetalQueue;
+        metalDevice = forceFailClosed ? nil : (explicitMetalDevice ?: (metalQueue ? metalQueue.device : nil));
+    } else {
+        metalQueue = forceFailClosed ? nil : (gAuditMetalQueueOverrideSet ? gAuditMetalQueueOverride : gCompositorMetalQueue);
+        metalDevice = forceFailClosed ? nil : (metalQueue ? metalQueue.device : gCompositorMetalDevice);
+        metalMode = atomic_load(&gDetectedMetalCompositor);
+    }
+    os_unfair_lock_unlock(&gMetalPoolLock);
 
     // 路径 A（真机 Build 865 默认）：Metal 异步合成器同队列 GPU Blit 同步回读。
     // 绝不对未完成渲染的 IOSurface 执行同步 CPU 锁读，拿不到同队列或 Blit 失败时严格 fail-closed 拒入库！
@@ -3685,6 +4028,20 @@ static void AMEditorPerfEncodeAndStorePixelBufferWithQuality(CVPixelBufferRef pi
             atomic_fetch_sub(&gPendingEncodes, 1);
         }
     });
+}
+
+static void AMEditorPerfEncodeAndStorePixelBufferWithQuality(CVPixelBufferRef pixelBuffer,
+                                                             uint64_t sessionID,
+                                                             int64_t frameIndex,
+                                                             uint64_t generation,
+                                                             uint64_t preRenderToken,
+                                                             uint64_t foregroundEpoch,
+                                                             BOOL fromPreRender,
+                                                             float renderCostMS,
+                                                             BOOL isDraftQuality) {
+    AMEditorPerfEncodeAndStorePixelBufferForCompositor(
+        pixelBuffer, sessionID, frameIndex, generation, preRenderToken, foregroundEpoch,
+        fromPreRender, renderCostMS, isDraftQuality, NO, nil, nil, 0);
 }
 
 static void AMEditorPerfEncodeAndStorePixelBuffer(CVPixelBufferRef pixelBuffer,
@@ -3987,7 +4344,8 @@ static void AMEditorPerfMaybeRefreshPausedFrameOnMain(AVPlayer * _Nullable playe
 }
 
 static void AMEditorPerfInvalidateAfterParameterEdit(void) {
-    gLastExplicitEditAt = CACurrentMediaTime();
+    CFTimeInterval now = CACurrentMediaTime();
+    gLastExplicitEditAt = now;
     os_unfair_lock_lock(&gLiveStateLock);
     AMEditorPerfCancelPendingBgRebuildResumeLocked();
     os_unfair_lock_unlock(&gLiveStateLock);
@@ -4001,10 +4359,32 @@ static void AMEditorPerfInvalidateAfterParameterEdit(void) {
     }
     double s = 0, e = 0;
     if (AMEditorPerfSelectedLayerTimeRange(&s, &e)) {
+        gLastScopedExplicitEditAt = now;
+        gLastScopedEditStartSec = s;
+        gLastScopedEditEndSec = e;
         AMEditorPerfInvalidateTimeRange(s, e);
     } else {
+        gLastFullExplicitEditAt = now;
         AMEditorPerfClearCache(YES);
     }
+}
+
+static void AMEditorPerfInvalidateFullAfterStructuralEdit(void) {
+    CFTimeInterval now = CACurrentMediaTime();
+    gLastExplicitEditAt = now;
+    gLastFullExplicitEditAt = now;
+    os_unfair_lock_lock(&gLiveStateLock);
+    AMEditorPerfCancelPendingBgRebuildResumeLocked();
+    os_unfair_lock_unlock(&gLiveStateLock);
+    os_unfair_lock_lock(&gCacheLock);
+    gSessionEditedSinceBaseline = YES;
+    NSString *dirtyFP = gActiveProjectFingerprint;
+    NSString *dirtyXML = gActiveProjectXMLPath;
+    os_unfair_lock_unlock(&gCacheLock);
+    if (dirtyFP.length || dirtyXML.length) {
+        AMEditorPerfDiscardAllPersistentSnapshotsForProject(dirtyFP, dirtyXML);
+    }
+    AMEditorPerfClearCache(YES);
 }
 
 // MARK: - [GEMINI-AUDIT-02] 同锁准入互斥 + 零在途检查 + 原子倍率写入（彻底消除 TOCTOU）
@@ -4856,6 +5236,27 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                         break;
                     }
                     int64_t f = frameNum.longLongValue;
+                    // v19: 预渲染前向窗口字节预算封顶（88% 缓存预算），绝不继续往后渲染导致 LRU 自淘汰播放头正前方片头帧！
+                    uint64_t loopBudget = AMEditorPerfCurrentCacheBudgetBytes();
+                    uint64_t preStopCap = (loopBudget * 88ULL) / 100ULL;
+                    uint64_t forwardWindowBytes = 0;
+                    os_unfair_lock_lock(&gCacheLock);
+                    if (gProjectSessionID == sessionID && gCacheGenerationLocked == gen) {
+                        for (NSNumber *k in gFrameCache) {
+                            int64_t idx = k.longLongValue;
+                            if (idx >= curFrame && idx < f) {
+                                AMCachedPreviewFrame *cf = gFrameCache[k];
+                                if (cf && cf.generation == gen) {
+                                    forwardWindowBytes += (uint64_t)cf.payload.length;
+                                }
+                            }
+                        }
+                    }
+                    os_unfair_lock_unlock(&gCacheLock);
+                    if (forwardWindowBytes >= preStopCap) {
+                        stopReason = @"budget";
+                        break;
+                    }
                     if (AMEditorPerfHasExactHighQualityFrame(sessionID, f)) continue;
 
                     CMTime reqTime = CMTimeMakeWithSeconds((double)f / fps, 600);
@@ -5177,7 +5578,40 @@ static void AMEditorPerfDiscoverViewsInHierarchy(UIView *view, NSUInteger depth,
     }
 }
 
-// MARK: - [GEMINI-AUDIT-05 / 01] 页面生命周期安全 Hook（严格校验目标子类实例 + 跨工程彻底解绑隔离）
+// MARK: - [GEMINI-AUDIT-05 / 01] 页面生命周期安全 Hook（严格校验目标子类实例 + 跨工程彻底解绑隔离 + 权威 XML 身份捕获）
+
+static BOOL hooked_NSFileManager_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
+    AMEditorPerfMaybeRecordProjectXMLPathDuringLoad(path);
+    return orig_NSFileManager_fileExistsAtPath ? orig_NSFileManager_fileExistsAtPath(self, _cmd, path) : NO;
+}
+
+static BOOL hooked_NSFileManager_fileExistsAtPathIsDir(id self, SEL _cmd, NSString *path, BOOL *isDirectory) {
+    AMEditorPerfMaybeRecordProjectXMLPathDuringLoad(path);
+    return orig_NSFileManager_fileExistsAtPathIsDir ? orig_NSFileManager_fileExistsAtPathIsDir(self, _cmd, path, isDirectory) : NO;
+}
+
+static void hooked_ProjectEditVC_viewDidLoad(id self, SEL _cmd) {
+    if (gClsProjectEditVC && ![self isKindOfClass:gClsProjectEditVC]) {
+        if (orig_ProjectEditVC_viewDidLoad) orig_ProjectEditVC_viewDidLoad(self, _cmd);
+        return;
+    }
+    NSMutableOrderedSet<NSString *> *captured = [NSMutableOrderedSet orderedSet];
+    void *prevSlot = tCapturedProjectXMLPathsPtr;
+    tCapturedProjectXMLPathsPtr = (__bridge void *)captured;
+    @try {
+        if (orig_ProjectEditVC_viewDidLoad) orig_ProjectEditVC_viewDidLoad(self, _cmd);
+    } @finally {
+        tCapturedProjectXMLPathsPtr = prevSlot;
+    }
+    if (captured.count == 1) {
+        objc_setAssociatedObject(self, kAMProjectAuthoritativeXMLPathKey, captured.firstObject, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        objc_setAssociatedObject(self, kAMProjectAuthXMLShortDurKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (captured.count > 1) {
+        // 严格唯一性：若意外捕获多个 XML 路径绝不猜测，保持 nil 走 fail-closed
+        objc_setAssociatedObject(self, kAMProjectAuthoritativeXMLPathKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        objc_setAssociatedObject(self, kAMProjectAuthXMLShortDurKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
 
 static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (gClsProjectEditVC && ![self isKindOfClass:gClsProjectEditVC]) {
@@ -5241,6 +5675,11 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gActiveProjectSessionID = expectedSessionID;
         gLiveBoundSessionID = 0;
         gLastExplicitEditAt = 0;
+        gLastFullExplicitEditAt = 0;
+        gLastScopedExplicitEditAt = 0;
+        gLastScopedEditStartSec = 0.0;
+        gLastScopedEditEndSec = 0.0;
+        gPreviewGestureActiveEdit = NO;
         gLivePlayer = nil;
         gLivePlayerItem = nil;
         gOrigVideoComp = nil;
@@ -5345,6 +5784,11 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         gActiveProjectSessionID = 0;
         gLiveBoundSessionID = 0;
         gLastExplicitEditAt = 0;
+        gLastFullExplicitEditAt = 0;
+        gLastScopedExplicitEditAt = 0;
+        gLastScopedEditStartSec = 0.0;
+        gLastScopedEditEndSec = 0.0;
+        gPreviewGestureActiveEdit = NO;
         gLivePlayer = nil;
         gLivePlayerItem = nil;
         gOrigVideoComp = nil;
@@ -5643,18 +6087,26 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             AMEditorPerfPrewarmInstructionBases(vc);
         }
 
-        BOOL hasMediaTracks = (item.asset.tracks.count > 0);
+        BOOL hasRealMedia = AMEditorPerfAssetHasRealMediaSegments(item.asset);
+        BOOL authShortRealProject = (!hasRealMedia && dur > 0.0 && dur <= kAMStartupPlaceholderMaxDur)
+            ? AMEditorPerfAuthoritativeXMLMatchesShortDuration(activeVCForFP, dur)
+            : NO;
         os_unfair_lock_lock(&gCacheLock);
         if (gProjectSessionID != sessionID) {
             os_unfair_lock_unlock(&gCacheLock);
             return;
         }
-        BOOL recentExplicitEdit = (CACurrentMediaTime() - gLastExplicitEditAt) < 0.75;
-        // [P2-2] 彻底解耦「是否是启动空占位项」与「是否足够长可持久快照」：
-        // Build 865 进工程首帧会连续绑定 1~2 次相同参数的 <=0.25s 无轨空占位项（0.17s 16:9）；
-        // 只要切入任意真实工程（含 0.30s 短真实工程或不同画幅/带轨短工程），都视为离开占位态并无条件清空全部占位帧，
-        // 同时绝不将真实短工程误判为占位项或屏蔽其后续画幅/时长编辑检测！
-        BOOL matchesPlaceholderShape = (dur > 0.0 && dur <= kAMStartupPlaceholderMaxDur && !hasMediaTracks);
+        CFTimeInterval bindNow = CACurrentMediaTime();
+        BOOL recentFullExplicitEdit = (bindNow - gLastFullExplicitEditAt) < 0.75;
+        BOOL recentScopedExplicitEdit = !recentFullExplicitEdit && ((bindNow - gLastScopedExplicitEditAt) < 0.75);
+        BOOL recentExplicitEdit = recentFullExplicitEdit || recentScopedExplicitEdit;
+        double scopedStartSec = gLastScopedEditStartSec;
+        double scopedEndSec = gLastScopedEditEndSec;
+        // [P2-2 / v19 真机修复] Build 865 启动 0.17s 空占位项带有 blankVideoTrack/silenceTrack 空轨（tracks.count > 0 但无真实媒体源），
+        // 且首 150ms AutoLayout 期间视口会从 1440x1440 微调为 1440x1377（dAR≈4.6%）。
+        // 改按「无真实媒体段 + 非权威短工程 XML + <=0.25s」精确识别启动占位项，既彻底避免误判占位为真实工程锁死 FP，
+        // 又严格保证 0.30s/带真实媒体/权威短工程 XML 离开占位态后立刻清空占位帧且完整保留后续编辑检测！
+        BOOL matchesPlaceholderShape = (dur > 0.0 && dur <= kAMStartupPlaceholderMaxDur && !hasRealMedia && !authShortRealProject);
         BOOL isPlaceholderItem = NO;
         if (!gSessionHasHydratedRealItem && matchesPlaceholderShape) {
             if (sessionJustBound || !gSessionCurrentItemIsPlaceholder) {
@@ -5663,7 +6115,7 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
                 BOOL sameDur = (gSessionPlaceholderDur > 0.0 && fabs(dur - gSessionPlaceholderDur) <= 0.03);
                 BOOL sameAspect = (gSessionPlaceholderSize.width > 1 && gSessionPlaceholderSize.height > 1 &&
                                    rsz.width > 1 && rsz.height > 1 &&
-                                   fabs((gSessionPlaceholderSize.width / gSessionPlaceholderSize.height) - (rsz.width / rsz.height)) <= 0.02);
+                                   fabs((gSessionPlaceholderSize.width / gSessionPlaceholderSize.height) - (rsz.width / rsz.height)) <= 0.10);
                 isPlaceholderItem = (sameDur && sameAspect);
             }
         }
@@ -5702,9 +6154,11 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
         if (recentExplicitEdit || aspectChanged || durChanged) {
             gSessionEditedSinceBaseline = YES;
         }
-        BOOL shouldClear = (sessionJustBound || leavingPlaceholder || aspectChanged || durChanged || recentExplicitEdit);
+        BOOL shouldFullClear = (sessionJustBound || leavingPlaceholder || aspectChanged || durChanged || recentFullExplicitEdit);
+        BOOL shouldScopedClear = (!shouldFullClear && recentScopedExplicitEdit);
+        BOOL shouldClear = (shouldFullClear || shouldScopedClear);
         uint64_t clearedCount = 0;
-        if (shouldClear) {
+        if (shouldFullClear) {
             uint64_t ng = ++gCacheGenerationLocked;
             uint64_t nt = ++gPreRenderCancelTokenLocked;
             atomic_store(&gCacheGenerationFast, ng);
@@ -5715,6 +6169,32 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             clearedCount = gFrameCache.count;
             [gFrameCache removeAllObjects];
             gCacheBytesUsed = 0;
+        } else if (shouldScopedClear) {
+            // v19: 局部图层编辑后原生重建触发 item.set_comp 时，仅失效受影响的选中图层区间，绝不连带清空其余几百帧未受影响缓存！
+            uint64_t ng = ++gCacheGenerationLocked;
+            uint64_t nt = ++gPreRenderCancelTokenLocked;
+            atomic_store(&gCacheGenerationFast, ng);
+            atomic_store(&gPreRenderCancelTokenFast, nt);
+            double useFps = (gCachedFPS > 1.0) ? gCachedFPS : 30.0;
+            int64_t f0 = (int64_t)floor(MAX(0.0, scopedStartSec) * useFps) - 1;
+            int64_t f1 = (int64_t)ceil(MAX(scopedStartSec, scopedEndSec) * useFps) + 1;
+            NSMutableArray<NSNumber *> *toRemove = [NSMutableArray array];
+            for (NSNumber *key in gFrameCache) {
+                int64_t idx = key.longLongValue;
+                if (idx >= f0 && idx <= f1) {
+                    [toRemove addObject:key];
+                } else {
+                    AMCachedPreviewFrame *kept = gFrameCache[key];
+                    if (kept) kept.generation = ng;
+                }
+            }
+            for (NSNumber *key in toRemove) {
+                AMCachedPreviewFrame *ev = gFrameCache[key];
+                uint64_t sz = (uint64_t)ev.payload.length;
+                gCacheBytesUsed = (gCacheBytesUsed > sz) ? (gCacheBytesUsed - sz) : 0;
+                [gFrameCache removeObjectForKey:key];
+            }
+            clearedCount = (uint64_t)toRemove.count;
         }
         BOOL needFingerprintResolve = (!isPlaceholderItem &&
                                        dur > 0.1 &&
@@ -6844,7 +7324,41 @@ static void hooked_PreviewView_touchesBegan(id self, SEL _cmd, NSSet<UITouch *> 
     if (orig_PreviewView_touchesBegan) orig_PreviewView_touchesBegan(self, _cmd, touches, event);
 }
 
+static BOOL AMEditorPerfPreviewViewIsActivelyEditing(id _Nullable previewView) {
+    if (!previewView) return NO;
+    Class cls = object_getClass(previewView);
+    static Class sResolvedPreviewCls = Nil;
+    if (!gPreviewIvarOffsetsResolved || sResolvedPreviewCls != cls) {
+        gPreviewTouchModeOffset = -1;
+        gPreviewUndoBatchOffset = -1;
+        for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+            if (gPreviewTouchModeOffset < 0) {
+                Ivar tm = class_getInstanceVariable(c, "touchMode");
+                if (tm) gPreviewTouchModeOffset = ivar_getOffset(tm);
+            }
+            if (gPreviewUndoBatchOffset < 0) {
+                Ivar ub = class_getInstanceVariable(c, "undoBatch");
+                if (ub) gPreviewUndoBatchOffset = ivar_getOffset(ub);
+            }
+        }
+        sResolvedPreviewCls = cls;
+        gPreviewIvarOffsetsResolved = YES;
+    }
+    if (gPreviewTouchModeOffset > 0) {
+        uint8_t touchMode = *(const uint8_t *)((const uint8_t *)(__bridge const void *)previewView + gPreviewTouchModeOffset);
+        BOOL hasUndoBatch = NO;
+        if (gPreviewUndoBatchOffset > 0) {
+            void *ubPtr = *(void * const *)((const uint8_t *)(__bridge const void *)previewView + gPreviewUndoBatchOffset);
+            hasUndoBatch = (ubPtr != NULL);
+        }
+        // Build 865 TouchMode: 0=none（纯预览视口缩放/平移/空触控），1..11=真实图层/锚点/手柄/手绘编辑
+        return (touchMode != 0) || hasUndoBatch || atomic_load(&gEditingParameter);
+    }
+    return atomic_load(&gEditingParameter) || AMEditorPerfSelectedLayerTimeRange(NULL, NULL);
+}
+
 static void hooked_PreviewView_touchesMoved(id self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
+    if (orig_PreviewView_touchesMoved) orig_PreviewView_touchesMoved(self, _cmd, touches, event);
     if (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]) {
         UITouch *t = touches.anyObject;
         if (t && [self isKindOfClass:UIView.class]) {
@@ -6855,20 +7369,22 @@ static void hooked_PreviewView_touchesMoved(id self, SEL _cmd, NSSet<UITouch *> 
                 gLastInteractionAt = CACurrentMediaTime();
                 atomic_store(&gInteracting, true);
                 AMEditorPerfRequestEnterDraftMode();
-                if (!gPreviewTouchMovedInvalidateSent) {
+                // v19: 仅当预览画布确实处于图层/锚点/手绘编辑态（touchMode != 0 / undoBatch != nil / gEditingParameter）才触发失效，
+                // 杜绝普通浏览视口或轻触画布把已缓存的几百帧瞬间清零！
+                if (!gPreviewTouchMovedInvalidateSent && AMEditorPerfPreviewViewIsActivelyEditing(self)) {
                     gPreviewTouchMovedInvalidateSent = YES;
                     AMEditorPerfInvalidateAfterParameterEdit();
                 }
             }
         }
     }
-    if (orig_PreviewView_touchesMoved) orig_PreviewView_touchesMoved(self, _cmd, touches, event);
 }
 
 static void hooked_PreviewView_touchesEnded(id self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
     if (orig_PreviewView_touchesEnded) orig_PreviewView_touchesEnded(self, _cmd, touches, event);
     if (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]) {
         if (gPreviewTouchMovedInvalidateSent) {
+            gPreviewTouchMovedInvalidateSent = NO;
             AMEditorPerfInvalidateAfterParameterEdit();
         }
         AMEditorPerformanceNotifyTouchActive(NO, @"ProjectPreviewView");
@@ -6878,43 +7394,57 @@ static void hooked_PreviewView_touchesEnded(id self, SEL _cmd, NSSet<UITouch *> 
 static void hooked_PreviewView_touchesCancelled(id self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
     if (orig_PreviewView_touchesCancelled) orig_PreviewView_touchesCancelled(self, _cmd, touches, event);
     if (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]) {
+        gPreviewTouchMovedInvalidateSent = NO;
         AMEditorPerformanceNotifyTouchActive(NO, @"ProjectPreviewView");
     }
 }
 
-static void AMEditorPerfHandleCanvasTransformGesture(UIGestureRecognizer *gr) {
+static void AMEditorPerfHandleCanvasTransformGestureAfterOrig(id previewView, UIGestureRecognizer *gr, BOOL preOrigEditing) {
     if (!gr || !atomic_load(&gEditorActive)) return;
     UIGestureRecognizerState st = gr.state;
     if (st == UIGestureRecognizerStateBegan || st == UIGestureRecognizerStateChanged) {
         gLastInteractionAt = CACurrentMediaTime();
         atomic_store(&gInteracting, true);
         AMEditorPerfRequestEnterDraftMode();
-        AMEditorPerfInvalidateAfterParameterEdit();
+        if (AMEditorPerfPreviewViewIsActivelyEditing(previewView) || preOrigEditing) {
+            gPreviewGestureActiveEdit = YES;
+            AMEditorPerfInvalidateAfterParameterEdit();
+        }
     } else if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateCancelled) {
-        AMEditorPerfInvalidateAfterParameterEdit();
+        BOOL wasEditing = gPreviewGestureActiveEdit || preOrigEditing || AMEditorPerfPreviewViewIsActivelyEditing(previewView);
+        gPreviewGestureActiveEdit = NO;
+        if (wasEditing) {
+            AMEditorPerfInvalidateAfterParameterEdit();
+        }
         AMEditorPerfScheduleDraftRestore();
     }
 }
 
 static void hooked_PreviewView_onPan(id self, SEL _cmd, UIPanGestureRecognizer *gr) {
-    if (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]) {
-        AMEditorPerfHandleCanvasTransformGesture(gr);
-    }
+    BOOL isTarget = (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]);
+    BOOL preEdit = isTarget ? AMEditorPerfPreviewViewIsActivelyEditing(self) : NO;
     if (orig_PreviewView_onPan) orig_PreviewView_onPan(self, _cmd, gr);
+    if (isTarget) {
+        AMEditorPerfHandleCanvasTransformGestureAfterOrig(self, gr, preEdit);
+    }
 }
 
 static void hooked_PreviewView_onPinch(id self, SEL _cmd, UIPinchGestureRecognizer *gr) {
-    if (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]) {
-        AMEditorPerfHandleCanvasTransformGesture(gr);
-    }
+    BOOL isTarget = (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]);
+    BOOL preEdit = isTarget ? AMEditorPerfPreviewViewIsActivelyEditing(self) : NO;
     if (orig_PreviewView_onPinch) orig_PreviewView_onPinch(self, _cmd, gr);
+    if (isTarget) {
+        AMEditorPerfHandleCanvasTransformGestureAfterOrig(self, gr, preEdit);
+    }
 }
 
 static void hooked_PreviewView_onRotate(id self, SEL _cmd, UIRotationGestureRecognizer *gr) {
-    if (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]) {
-        AMEditorPerfHandleCanvasTransformGesture(gr);
-    }
+    BOOL isTarget = (!gClsProjectPreviewView || [self isKindOfClass:gClsProjectPreviewView]);
+    BOOL preEdit = isTarget ? AMEditorPerfPreviewViewIsActivelyEditing(self) : NO;
     if (orig_PreviewView_onRotate) orig_PreviewView_onRotate(self, _cmd, gr);
+    if (isTarget) {
+        AMEditorPerfHandleCanvasTransformGestureAfterOrig(self, gr, preEdit);
+    }
 }
 
 static BOOL hooked_UISlider_beginTrack(id self, SEL _cmd, UITouch *touch, UIEvent *event) {
@@ -6981,7 +7511,7 @@ static void hooked_UIControl_sendAction(id self, SEL _cmd, SEL action, id target
             [lower containsString:@"group"] ||
             [lower containsString:@"mask"];
         if (isExplicitContentEdit) {
-            AMEditorPerfInvalidateAfterParameterEdit();
+            AMEditorPerfInvalidateFullAfterStructuralEdit();
         } else if (atomic_load(&gEditingParameter) && target) {
             NSString *targetCls = NSStringFromClass([target class]) ?: @"";
             if ([targetCls containsString:@"EditingPanel"] || [targetCls containsString:@"Effect"] ||
@@ -7024,7 +7554,12 @@ static void AMEditorPerfDispatchRequestToNative(id compositor, SEL sel,
         gAuditBeforeDispatchLockHook();
     }
 
-    // 预分配请求标签（锁内零堆分配，且沿用首次接收时固定的不可升级出生票据 ingress）
+    // 预分配请求标签（锁内零堆分配，且沿用首次接收时固定的不可升级出生票据 ingress 与当前生产合成器专属 Metal 队列）
+    id<MTLCommandQueue> compMetalQueue = nil;
+    id<MTLDevice> compMetalDevice = nil;
+    int compMetalMode = 0;
+    AMEditorPerfProbeCompositorMetalQueueResolved(compositor, &compMetalQueue, &compMetalDevice, &compMetalMode);
+
     AMPreviewRequestTag *tag = [[AMPreviewRequestTag alloc] init];
     tag.sessionID = ingress.sessionID;
     tag.frameIndex = frameIndex;
@@ -7035,6 +7570,9 @@ static void AMEditorPerfDispatchRequestToNative(id compositor, SEL sel,
     tag.isDraft = isDraftReq;
     tag.isPreRender = isPreRenderReq;
     tag.tracksOrigInstr = tracksOrigInstr;
+    tag.metalQueue = compMetalQueue;
+    tag.metalDevice = compMetalDevice;
+    tag.metalMode = compMetalMode;
 
     // [GEMINI-AUDIT-02 / 07] 准入判断、单槽入队与在途登记全部置于同一个 gLiveStateLock 原子临界区：
     // 消除先锁外读快照再二次加锁入槽导致的失去唤醒空档，同时保证与倍率切换门闩严格互斥！
@@ -7433,7 +7971,7 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
     }
     os_unfair_lock_unlock(&gLiveStateLock);
 
-    // 在途未跨越倍率纪元且携带有效生成票据时，执行零 Pool 滞留快拷异步入库
+    // 在途未跨越倍率纪元且携带有效生成票据时，使用生产该帧合成器的专属 Metal 队列执行零 Pool 滞留同步快拷异步入库
     if (finishedFrame && (scaleEpochUnchanged || scaleMatchesForStore) &&
         tag.sessionID == atomic_load(&gProjectSessionIDFast) &&
         tag.generation == atomic_load(&gCacheGenerationFast) &&
@@ -7441,7 +7979,7 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
         tag.foregroundEpoch == atomic_load(&gAppForegroundEpoch) &&
         atomic_load(&gAppInForeground) &&
         atomic_load(&gEditorActive) && !atomic_load(&gExportActive)) {
-        AMEditorPerfEncodeAndStorePixelBufferWithQuality(
+        AMEditorPerfEncodeAndStorePixelBufferForCompositor(
             finishedFrame,
             tag.sessionID,
             tag.frameIndex,
@@ -7450,7 +7988,11 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
             tag.foregroundEpoch,
             tag.isPreRender,
             renderCostMS,
-            tag.isDraft);
+            tag.isDraft,
+            YES,
+            tag.metalQueue,
+            tag.metalDevice,
+            tag.metalMode);
     }
 
     if (adaptivePlayScaleToRequest > 0.1f) {
@@ -7831,10 +8373,16 @@ void AMEditorPerformanceInstall(void) {
 
         // 1. 编辑器与子面板生命周期（全部通过 AMEditorPerfSafeHook 注入子类自身，零基类污染）
         gClsProjectEditVC = AMEditorPerfClass(@"AlightMotion.ProjectEditVC", "_TtC12AlightMotion13ProjectEditVC");
+        AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidLoad),
+                             (IMP)hooked_ProjectEditVC_viewDidLoad, (IMP *)&orig_ProjectEditVC_viewDidLoad);
         AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
                              (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
         AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
                              (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+        AMEditorPerfSafeHook(NSFileManager.class, @selector(fileExistsAtPath:),
+                             (IMP)hooked_NSFileManager_fileExistsAtPath, (IMP *)&orig_NSFileManager_fileExistsAtPath);
+        AMEditorPerfSafeHook(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:),
+                             (IMP)hooked_NSFileManager_fileExistsAtPathIsDir, (IMP *)&orig_NSFileManager_fileExistsAtPathIsDir);
 
         gClsEditingPanelVC = AMEditorPerfClass(@"AlightMotion.EditingPanelVC", "_TtC12AlightMotion14EditingPanelVC");
         AMEditorPerfSafeHook(gClsEditingPanelVC, @selector(viewWillAppear:),
@@ -8003,6 +8551,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v18 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v19 installed (Build 865)");
     });
 }
