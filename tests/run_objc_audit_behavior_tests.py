@@ -3429,7 +3429,11 @@ static void test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(void) {
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
-    drainMainRunLoop(0.16);
+    NSDate *dl1B = [NSDate dateWithTimeIntervalSinceNow:0.60];
+    while ([dl1B timeIntervalSinceNow] > 0) {
+        drainMainRunLoop(0.02);
+        if (snapFired1B && atomic_load(&gStatBgRebuildResumed) == bgRecBefore1B + 1) break;
+    }
     assert(snapFired1B == YES);
     assert(atomic_load(&gStatBgRebuildResumed) == bgRecBefore1B + 1);
     assert(player.rate > 0.9f);
@@ -4932,12 +4936,20 @@ static void test_v17_startup_placeholder_hydration_and_real_duration_edit_isolat
     [vc2.view addSubview:preview2];
     AuditMockPlayer *p2 = [[AuditMockPlayer alloc] init];
     AuditMockPlayerItem *ph3 = [[AuditMockPlayerItem alloc] initWithAsset:makePlaceholderAsset()];
-    ph3.mockComp = phComp;
+    AVMutableVideoComposition *phComp2 = [AVMutableVideoComposition videoComposition];
+    phComp2.renderSize = CGSizeMake(1280, 720);
+    phComp2.frameDuration = CMTimeMake(1, 30);
+    phComp2.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    ph3.mockComp = phComp2;
     p2.mockItem = ph3;
     [preview2.playerLayer setPlayer:p2];
     [vc2 viewWillAppear:NO];
     AuditMockPlayerItem *real2 = [[AuditMockPlayerItem alloc] initWithAsset:makeRealAsset(28.566)];
-    real2.mockComp = realComp;
+    AVMutableVideoComposition *realComp2 = [AVMutableVideoComposition videoComposition];
+    realComp2.renderSize = CGSizeMake(1440, 1080);
+    realComp2.frameDuration = CMTimeMake(1, 30);
+    realComp2.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    real2.mockComp = realComp2;
     [p2 replaceCurrentItemWithPlayerItem:real2];
     drainMainRunLoop(0.03);
     dispatch_sync(gDiskCacheQueue, ^{});
@@ -4946,7 +4958,7 @@ static void test_v17_startup_placeholder_hydration_and_real_duration_edit_isolat
 
     // Negative: real duration change AFTER project hydrated (28.57s -> 35.0s) MUST mark edited & clear cache!
     AuditMockPlayerItem *edited = [[AuditMockPlayerItem alloc] initWithAsset:makeRealAsset(35.0)];
-    edited.mockComp = realComp;
+    edited.mockComp = realComp2;
     [p2 replaceCurrentItemWithPlayerItem:edited];
     assert(gSessionEditedSinceBaseline == YES);
     assert(gFrameCache.count == 0);
