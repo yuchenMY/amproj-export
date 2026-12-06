@@ -2403,6 +2403,7 @@ static void test_v11_prerender_copy_preserves_ownership_and_stores_frames(void) 
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
 
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] init];
@@ -2545,6 +2546,7 @@ static void test_v11_bg_rebuild_seamless_resume_and_no_zero_seek(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     gLastExplicitEditAt = 0;
 
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
@@ -2721,6 +2723,7 @@ static void test_v12_prerender_idle_wake_after_late_frame_and_cancellations(void
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     gLastInteractionAt = 0;
     gLastExplicitEditAt = 0;
     gAuditActiveGestureOverride = NULL;
@@ -2960,6 +2963,7 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     gLastInteractionAt = 0;
     gLastExplicitEditAt = 0;
     gAuditActiveGestureOverride = NULL;
@@ -3142,6 +3146,7 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     atomic_store(&gBypassCacheForNextRefresh, false);
     gLastInteractionAt = 0;
     gLastExplicitEditAt = 0;
@@ -3346,6 +3351,7 @@ static void test_v14_orig_completion_frame_snap_seek_and_rapid_cuts(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     gLastExplicitEditAt = 0;
     gAuditActiveGestureOverride = NULL;
 
@@ -3586,6 +3592,7 @@ static void test_v15_first_seek_claim_preempt_all_completion_apis(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     gLastExplicitEditAt = 0;
     gAuditActiveGestureOverride = NULL;
 
@@ -3916,6 +3923,7 @@ static void test_v15_thermal_critical_prerender_cap_and_cancellations(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
     gLastInteractionAt = 0;
     gLastExplicitEditAt = 0;
     gAuditActiveGestureOverride = NULL;
@@ -4176,6 +4184,7 @@ static void test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(void) {
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
 
     UINavigationController *nav2 = [[UINavigationController alloc] init];
     _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
@@ -4985,6 +4994,7 @@ static void test_v17_mem_warn_preserves_deferred_duration_during_playback_and_in
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
 
     gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
     AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
@@ -5372,23 +5382,26 @@ static void test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(vo
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"am_v18_fp_%d_%llu", getpid(), (unsigned long long)CFAbsoluteTimeGetCurrent()]];
-    NSString *projDir = [tmpRoot stringByAppendingPathComponent:@"projects"];
-    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"disk_cache"];
-    NSString *mediaDir = [tmpRoot stringByAppendingPathComponent:@"media"];
-    assert([fm createDirectoryAtPath:projDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *projDir = [tmpRoot stringByAppendingPathComponent:@"Library"];
+    NSString *depsDir = [projDir stringByAppendingPathComponent:@"project-dependencies"];
+    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"DiskCache"];
+    assert([fm createDirectoryAtPath:depsDir withIntermediateDirectories:YES attributes:nil error:nil]);
     assert([fm createDirectoryAtPath:diskDir withIntermediateDirectories:YES attributes:nil error:nil]);
-    assert([fm createDirectoryAtPath:mediaDir withIntermediateDirectories:YES attributes:nil error:nil]);
 
-    NSString *clipA = [mediaDir stringByAppendingPathComponent:@"clip_a.mp4"];
-    NSString *clipB = [mediaDir stringByAppendingPathComponent:@"clip_b.mp4"];
+    NSString *clipA = [depsDir stringByAppendingPathComponent:@"clip_a.mp4"];
+    NSString *clipB = [depsDir stringByAppendingPathComponent:@"clip_b.mp4"];
     assert([[@"MEDIA_A" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:clipA atomically:YES]);
     assert([[@"MEDIA_B" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:clipB atomically:YES]);
 
     // Real iOS Build 865 scenario: XML canvas is 1920x1080 (16:9), while preview AVVideoComposition.renderSize is portrait viewport 1170x1050 (1.114)!
-    NSString *xmlTarget = @"<scene title=\"你讨厌和我在一起吗qwq2\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"10000\">"
-                          @"<video src=\"ammedia:clip_a.mp4\" startTime=\"0\" endTime=\"10000\"/></scene>";
-    NSString *xmlDistractor = @"<scene title=\"干扰工程\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"10000\">"
-                              @"<video src=\"ammedia:clip_b.mp4\" startTime=\"0\" endTime=\"10000\"/></scene>";
+    NSString *xmlTarget = @"<?xml version='1.0' encoding='UTF-8' ?>\n"
+                          @"<scene title=\"你讨厌和我在一起吗qwq2\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"10000\">\n"
+                          @"  <media uri=\"am-internal:///clip_a.mp4\" type=\"video/mp4\"/>\n"
+                          @"</scene>\n";
+    NSString *xmlDistractor = @"<?xml version='1.0' encoding='UTF-8' ?>\n"
+                              @"<scene title=\"干扰工程\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"10000\">\n"
+                              @"  <media uri=\"am-internal:///clip_b.mp4\" type=\"video/mp4\"/>\n"
+                              @"</scene>\n";
     assert([xmlTarget writeToFile:[projDir stringByAppendingPathComponent:@"target.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     assert([xmlDistractor writeToFile:[projDir stringByAppendingPathComponent:@"other.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
 
@@ -5396,13 +5409,13 @@ static void test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(vo
     gAuditDiskCacheDirOverride = diskDir;
     gAuditRendererIdentityOverride = @"v18-test-renderer";
     gAuditCloudEffectsStateProviderSet = YES;
-    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * {
-        return @{ @"ok": @YES, @"digest": @"v18-cloud-digest" };
-    };
+    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * _Nullable { return nil; };
 
     atomic_store(&gAppInForeground, true);
     atomic_store(&gEditorActive, true);
     atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    gLastExplicitEditAt = 0;
     gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
     AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
                          (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
@@ -5417,8 +5430,11 @@ static void test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(vo
         AVAsset *a = [[AVAsset alloc] init];
         a.mockDuration = CMTimeMakeWithSeconds(durSec, 600);
         AVAssetTrackSegment *seg = [[AVAssetTrackSegment alloc] init];
+        seg.empty = NO;
         seg.sourceURL = [NSURL fileURLWithPath:path];
+        seg.sourceTrackID = 1;
         AVAssetTrack *tr = [[AVAssetTrack alloc] init];
+        tr.trackID = 1;
         tr.mediaType = @"vide";
         tr.segments = @[seg];
         a.tracks = @[tr];
@@ -5490,8 +5506,8 @@ static void test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(vo
     dispatch_sync(gDiskCacheQueue, ^{});
 
     // Session 3: media-less ambiguous projects without visible title MUST fail-closed!
-    NSString *vec1 = @"<scene title=\"矢量A\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"12000\"/>";
-    NSString *vec2 = @"<scene title=\"矢量B\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"12000\"/>";
+    NSString *vec1 = @"<?xml version='1.0' encoding='UTF-8' ?>\n<scene title=\"矢量A\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"12000\"/>\n";
+    NSString *vec2 = @"<?xml version='1.0' encoding='UTF-8' ?>\n<scene title=\"矢量B\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"12000\"/>\n";
     assert([vec1 writeToFile:[projDir stringByAppendingPathComponent:@"vec1.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     assert([vec2 writeToFile:[projDir stringByAppendingPathComponent:@"vec2.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
 
@@ -5536,6 +5552,7 @@ static void test_v18_set_comp_reused_instruction_paired_scale_restore_and_preren
     atomic_store(&gExportActive, false);
     atomic_store(&gInteracting, false);
     atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
 
     gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
     gClsAMCompositor = _TtC12AlightMotion12AMCompositor.class;
