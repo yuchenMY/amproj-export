@@ -562,6 +562,7 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
 static void AMEditorPerfArchiveCacheSnapshotIfSafe(BOOL forBackground);
 static void AMEditorPerfDiscardAllPersistentSnapshotsForProject(NSString * _Nullable fingerprint,
                                                                 NSString * _Nullable xmlPath);
+static NSString *AMEditorPerfProjectLibraryDir(void);
 static void AMEditorPerfOnCloudPluginsStateChanged(void);
 static NSString *AMEditorPerfComputeRendererIdentityDigest(void);
 static NSString * _Nullable AMEditorPerfComputeCloudEffectsIdentityDigest(BOOL *validOut);
