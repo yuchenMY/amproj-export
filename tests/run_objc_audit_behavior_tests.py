@@ -4492,6 +4492,566 @@ static void test_v16_project_fingerprint_cache_retention_and_invalidation(void) 
     printf("PASS [V16-PROJECT-CACHE-RETENTION]: RAM/disk/bg restore, cross-project isolation, XML mutation/edit invalidation, corruption immunity & ambiguity rejection verified\n");
 }
 
+static void test_v17_output_dependency_fingerprint_cloud_renderer_font_image_and_fail_closed(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"amproj_v17_deps_%d", getpid()]];
+    NSString *libDir = [tmpRoot stringByAppendingPathComponent:@"Library"];
+    NSString *depsDir = [libDir stringByAppendingPathComponent:@"project-dependencies"];
+    NSString *dlFontsDir = [libDir stringByAppendingPathComponent:@"dlfonts"];
+    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"DiskCache"];
+    [fm removeItemAtPath:tmpRoot error:nil];
+    [fm createDirectoryAtPath:depsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:dlFontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:diskDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    gAuditProjectLibraryDirOverride = libDir;
+    gAuditDiskCacheDirOverride = diskDir;
+
+    NSString *vidPath = [depsDir stringByAppendingPathComponent:@"1111222233334444555566667777888899990000.MP4"];
+    NSString *imgPath = [depsDir stringByAppendingPathComponent:@"AABBCCDD11223344556677889900AABBCCDD1122.PNG"];
+    NSString *fontPath = [depsDir stringByAppendingPathComponent:@"FF833B108F692AFA1EF6D039D454948CFCD0AC01.TTF"];
+    NSString *impFontPath = [dlFontsDir stringByAppendingPathComponent:@"CustomBrand.otf"];
+    [@"VIDEO_BYTES_V1_0001" writeToFile:vidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"PNG_PAYLOAD_V1_0001" writeToFile:imgPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"TTF_GLYPHS_V1_00001" writeToFile:fontPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"OTF_GLYPHS_V1_00001" writeToFile:impFontPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    NSString *xmlPath = [libDir stringByAppendingPathComponent:@"12345678-AAAA-BBBB-CCCC-1234567890AB.xml"];
+    NSString *xmlRich =
+        @"<?xml version='1.0' encoding='UTF-8' ?>\n"
+         "<scene title=\"RichDepProj\" width=\"1920\" height=\"1080\" totalTime=\"18533\" fps=\"30\" modifiedTime=\"5000\">\n"
+         "  <media uri=\"am-internal:///1111222233334444555566667777888899990000.MP4\" type=\"video/mp4\"/>\n"
+         "  <media uri=\"am-internal:///AABBCCDD11223344556677889900AABBCCDD1122.PNG\" type=\"image/png\"/>\n"
+         "  <shape fillType=\"media\" fillImage=\"am-internal:///AABBCCDD11223344556677889900AABBCCDD1122.PNG\">\n"
+         "    <effect id=\"com.autfeng.effects.Turbulent\"/>\n"
+         "  </shape>\n"
+         "  <text font=\"am-internal:///FF833B108F692AFA1EF6D039D454948CFCD0AC01.TTF\"><content>Hello</content></text>\n"
+         "  <text font=\"imported?name=CustomBrand.otf\"><content>Brand</content></text>\n"
+         "</scene>\n";
+    [xmlRich writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    __block NSDictionary *mockCloudState = @{
+        @"protocol_version": @3,
+        @"catalog_revision": @10,
+        @"bundled_effects_fingerprint": @"bundled_fp_01",
+        @"effect_count": @1,
+        @"plugins": @[
+            @{
+                @"id": @"turbulent",
+                @"version_id": @"ver_1",
+                @"sha256": @"1111111111111111111111111111111111111111111111111111111111111111",
+                @"kind": @"custom_plugin",
+                @"effect_id": @"com.autfeng.effects.Turbulent",
+                @"target_path": @"BuiltinEffects/turbulent.xml"
+            }
+        ]
+    };
+    gAuditCloudEffectsStateProviderSet = YES;
+    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * _Nullable {
+        return mockCloudState;
+    };
+    gAuditRendererIdentityOverride = @"renderer_v17_build_A";
+
+    os_unfair_lock_lock(&gCacheLock);
+    gLastObservedCloudEffectsDigest = nil;
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+
+    AVAsset *(^makeAssetWithVid)(double) = ^AVAsset *(double sec) {
+        AVAsset *a = [[AVAsset alloc] init];
+        a.mockDuration = CMTimeMakeWithSeconds(sec, 600);
+        AVAssetTrackSegment *seg = [AVAssetTrackSegment new];
+        seg.empty = NO;
+        seg.sourceURL = [NSURL fileURLWithPath:vidPath];
+        seg.sourceTrackID = 1;
+        AVAssetTrack *tr = [AVAssetTrack new];
+        tr.trackID = 1;
+        tr.mediaType = @"vide";
+        tr.segments = @[seg];
+        a.tracks = @[tr];
+        return a;
+    };
+
+    NSMutableArray *navKeepers = [NSMutableArray array];
+    void (^enterRich)(_TtC12AlightMotion13ProjectEditVC **, double, CGSize) =
+        ^(_TtC12AlightMotion13ProjectEditVC **vcOut, double sec, CGSize rsz) {
+            UINavigationController *navObj = [[UINavigationController alloc] init];
+            [navKeepers addObject:navObj];
+            _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+            navObj.viewControllers = @[vc];
+            vc.navigationController = navObj;
+            _TtC12AlightMotion18ProjectPreviewView *preview =
+                [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+            [vc.view addSubview:preview];
+            AuditMockPlayer *p = [[AuditMockPlayer alloc] init];
+            AuditMockPlayerItem *it = [[AuditMockPlayerItem alloc] initWithAsset:makeAssetWithVid(sec)];
+            _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+            AVMutableVideoComposition *c = [AVMutableVideoComposition videoComposition];
+            c.renderSize = rsz;
+            c.frameDuration = CMTimeMake(1, 30);
+            c.instructions = @[ins];
+            it.mockComp = c;
+            p.mockItem = it;
+            [preview.playerLayer setPlayer:p];
+            [vc viewWillAppear:NO];
+            drainMainRunLoop(0.03);
+            dispatch_sync(gDiskCacheQueue, ^{});
+            if (vcOut) *vcOut = vc;
+        };
+
+    void (^leaveRich)(_TtC12AlightMotion13ProjectEditVC *) = ^(_TtC12AlightMotion13ProjectEditVC *vc) {
+        vc.navigationController = nil;
+        vc.isMovingFromParentViewController = YES;
+        [vc viewDidDisappear:NO];
+        dispatch_sync(gDiskCacheQueue, ^{});
+    };
+
+    void (^seedRich)(int) = ^(int count) {
+        os_unfair_lock_lock(&gCacheLock);
+        uint64_t sid = gProjectSessionID;
+        uint64_t gen = gCacheGenerationLocked;
+        uint64_t tok = gPreRenderCancelTokenLocked;
+        os_unfair_lock_unlock(&gCacheLock);
+        uint64_t fg = atomic_load(&gAppForegroundEpoch);
+        for (int i = 0; i < count; i++) {
+            AMCachedPreviewFrame *f = makeDummyFrame(i * 4, gen);
+            assert(AMEditorPerfTryCommitFrameEntry(f, sid, gen, tok, fg, YES, kAMCacheMaxBytesNormal));
+        }
+    };
+
+    void (^replaceSameSizePreserveMtime)(NSString *, NSString *) = ^(NSString *path, NSString *newText) {
+        NSDictionary *before = [fm attributesOfItemAtPath:path error:nil];
+        NSDate *origMtime = before[NSFileModificationDate];
+        [newText writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (origMtime) {
+            [fm setAttributes:@{NSFileModificationDate: origMtime} ofItemAtPath:path error:nil];
+        }
+    };
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    gLastExplicitEditAt = 0;
+
+    // A. Positive: completely unchanged rich project (fonts + images + video + cloud effect) restores via RAM and disk!
+    _TtC12AlightMotion13ProjectEditVC *vc1 = nil;
+    enterRich(&vc1, 18.533, CGSizeMake(1920, 1080));
+    assert(gActiveProjectFingerprint.length == 64);
+    assert(gActiveProjectDepPaths.count == 4); // vid + img + ttf + otf
+    seedRich(6);
+    leaveRich(vc1);
+    assert(gParkedCacheSnapshot != nil && gParkedCacheSnapshot.frames.count == 6);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotFilePath()]);
+
+    _TtC12AlightMotion13ProjectEditVC *vc2 = nil;
+    enterRich(&vc2, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 6);
+    leaveRich(vc2);
+
+    // Drop RAM parked snapshot -> verify cold disk restore
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    _TtC12AlightMotion13ProjectEditVC *vc3 = nil;
+    enterRich(&vc3, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 6);
+    leaveRich(vc3);
+
+    // B. Negative (Codex P2): Cloud effect implementation updated (same XML, same media!) -> MUST reject both RAM & disk!
+    mockCloudState = @{
+        @"protocol_version": @3,
+        @"catalog_revision": @11,
+        @"bundled_effects_fingerprint": @"bundled_fp_01",
+        @"effect_count": @1,
+        @"plugins": @[
+            @{
+                @"id": @"turbulent",
+                @"version_id": @"ver_2",
+                @"sha256": @"2222222222222222222222222222222222222222222222222222222222222222",
+                @"kind": @"custom_plugin",
+                @"effect_id": @"com.autfeng.effects.Turbulent",
+                @"target_path": @"BuiltinEffects/turbulent.xml"
+            }
+        ]
+    };
+    _TtC12AlightMotion13ProjectEditVC *vcCloud = nil;
+    enterRich(&vcCloud, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 0);
+    assert(gParkedCacheSnapshot == nil);
+    seedRich(6);
+    leaveRich(vcCloud);
+    assert(gParkedCacheSnapshot != nil);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotFilePath()]);
+
+    // Live cloud plugin update notification MUST proactively purge RAM parked snapshot AND disk snapshot!
+    mockCloudState = @{
+        @"protocol_version": @3,
+        @"catalog_revision": @12,
+        @"bundled_effects_fingerprint": @"bundled_fp_01",
+        @"effect_count": @1,
+        @"plugins": @[
+            @{
+                @"id": @"turbulent",
+                @"version_id": @"ver_3",
+                @"sha256": @"3333333333333333333333333333333333333333333333333333333333333333",
+                @"kind": @"custom_plugin",
+                @"effect_id": @"com.autfeng.effects.Turbulent",
+                @"target_path": @"BuiltinEffects/turbulent.xml"
+            }
+        ]
+    };
+    AMEditorPerfOnCloudPluginsStateChanged();
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gParkedCacheSnapshot == nil);
+    assert(![fm fileExistsAtPath:AMEditorPerfDiskSnapshotFilePath()]);
+
+    // Re-seed under ver_3 for next negative tests
+    _TtC12AlightMotion13ProjectEditVC *vcSeed = nil;
+    enterRich(&vcSeed, 18.533, CGSizeMake(1920, 1080));
+    seedRich(6);
+    leaveRich(vcSeed);
+    assert(gParkedCacheSnapshot != nil && [fm fileExistsAtPath:AMEditorPerfDiskSnapshotFilePath()]);
+
+    // C. Negative (Codex P2): Renderer/dylib code identity changed -> MUST reject RAM & disk restore!
+    gAuditRendererIdentityOverride = @"renderer_v17_build_B";
+    _TtC12AlightMotion13ProjectEditVC *vcRen = nil;
+    enterRich(&vcRen, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 0);
+    seedRich(6);
+    leaveRich(vcRen);
+
+    // D. Negative (Codex P2): Same-path TTF font replaced with IDENTICAL byte size & IDENTICAL mtime (XML unchanged!) -> MUST reject!
+    replaceSameSizePreserveMtime(fontPath, @"TTF_GLYPHS_V2_99999");
+    _TtC12AlightMotion13ProjectEditVC *vcFont1 = nil;
+    enterRich(&vcFont1, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 0);
+    seedRich(6);
+    leaveRich(vcFont1);
+
+    // D2: Same-path imported?name= OTF font replaced with IDENTICAL byte size & IDENTICAL mtime -> MUST reject!
+    replaceSameSizePreserveMtime(impFontPath, @"OTF_GLYPHS_V2_99999");
+    _TtC12AlightMotion13ProjectEditVC *vcFont2 = nil;
+    enterRich(&vcFont2, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 0);
+    seedRich(6);
+    leaveRich(vcFont2);
+
+    // E. Negative (Codex P2): Same-path PNG image replaced with IDENTICAL byte size & IDENTICAL mtime (XML & AVComposition unchanged!) -> MUST reject!
+    replaceSameSizePreserveMtime(imgPath, @"PNG_PAYLOAD_V2_9999");
+    _TtC12AlightMotion13ProjectEditVC *vcImg = nil;
+    enterRich(&vcImg, 18.533, CGSizeMake(1920, 1080));
+    assert(gFrameCache.count == 0);
+    seedRich(6);
+
+    // E2: Backgrounding -> PNG replaced while in background -> DidBecomeActive MUST reject foreground disk restore!
+    AMEditorPerfHandleDidEnterBackground();
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gFrameCache.count == 0);
+    replaceSameSizePreserveMtime(imgPath, @"PNG_PAYLOAD_V3_8888");
+    AMEditorPerfHandleDidBecomeActive();
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gFrameCache.count == 0);
+    leaveRich(vcImg);
+
+    // F. Negative (Codex P2): Unresolvable external dependency -> strict fail-closed!
+    // F1: Missing custom font file referenced by XML
+    [fm removeItemAtPath:fontPath error:nil];
+    _TtC12AlightMotion13ProjectEditVC *vcMissFont = nil;
+    enterRich(&vcMissFont, 18.533, CGSizeMake(1920, 1080));
+    assert(gActiveProjectFingerprint == nil);
+    assert(gFrameCache.count == 0);
+    seedRich(6);
+    leaveRich(vcMissFont);
+    assert(gParkedCacheSnapshot == nil);
+
+    // F2: Unverifiable phasset- URI referenced by XML -> fail-closed!
+    [@"TTF_GLYPHS_V2_99999" writeToFile:fontPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *xmlPhAsset = [xmlRich stringByReplacingOccurrencesOfString:
+        @"am-internal:///AABBCCDD11223344556677889900AABBCCDD1122.PNG"
+                                                              withString:@"phasset-image://ABC-123-LOCAL-ID"];
+    [xmlPhAsset writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    _TtC12AlightMotion13ProjectEditVC *vcPh = nil;
+    enterRich(&vcPh, 18.533, CGSizeMake(1920, 1080));
+    assert(gActiveProjectFingerprint == nil);
+    assert(gFrameCache.count == 0);
+    leaveRich(vcPh);
+
+    gAuditProjectLibraryDirOverride = nil;
+    gAuditDiskCacheDirOverride = nil;
+    gAuditRendererIdentityOverride = nil;
+    gAuditCloudEffectsStateProviderSet = NO;
+    gAuditCloudEffectsStateProvider = nil;
+    os_unfair_lock_lock(&gCacheLock);
+    gLastObservedCloudEffectsDigest = nil;
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS [V17-OUTPUT-DEP-FINGERPRINT]: Cloud plugin version, renderer identity, same-path font/image replacement & fail-closed unresolved deps verified\n");
+}
+
+static void test_v17_startup_placeholder_hydration_and_real_duration_edit_isolation(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"amproj_v17_ph_%d", getpid()]];
+    NSString *libDir = [tmpRoot stringByAppendingPathComponent:@"Library"];
+    NSString *depsDir = [libDir stringByAppendingPathComponent:@"project-dependencies"];
+    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"DiskCache"];
+    [fm removeItemAtPath:tmpRoot error:nil];
+    [fm createDirectoryAtPath:depsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:diskDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    gAuditProjectLibraryDirOverride = libDir;
+    gAuditDiskCacheDirOverride = diskDir;
+    gAuditRendererIdentityOverride = @"renderer_v17_ph";
+    gAuditCloudEffectsStateProviderSet = YES;
+    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * _Nullable { return nil; };
+
+    NSString *vidPath = [depsDir stringByAppendingPathComponent:@"8454239384A2B0DB3BB761895EFB43835B1E410B.MP4"];
+    [@"VID_4_3_DATA" writeToFile:vidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *xmlPath = [libDir stringByAppendingPathComponent:@"432E0B2E-8F6B-426E-A4A7-4724A1B86CC5.xml"];
+    NSString *xmlContent =
+        @"<?xml version='1.0' encoding='UTF-8' ?>\n"
+         "<scene title=\"Proj43\" width=\"1440\" height=\"1080\" totalTime=\"28566\" fps=\"30\" modifiedTime=\"9000\">\n"
+         "  <media uri=\"am-internal:///8454239384A2B0DB3BB761895EFB43835B1E410B.MP4\" type=\"video/mp4\"/>\n"
+         "</scene>\n";
+    [xmlContent writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(replaceCurrentItemWithPlayerItem:),
+                         (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
+
+    AVAsset *(^makePlaceholderAsset)(void) = ^AVAsset *(void) {
+        AVAsset *a = [[AVAsset alloc] init];
+        a.mockDuration = CMTimeMakeWithSeconds(0.1667, 600); // exact real Build 865 5-frame 0.17s startup placeholder!
+        a.tracks = @[];
+        return a;
+    };
+    AVAsset *(^makeRealAsset)(double) = ^AVAsset *(double sec) {
+        AVAsset *a = [[AVAsset alloc] init];
+        a.mockDuration = CMTimeMakeWithSeconds(sec, 600);
+        AVAssetTrackSegment *seg = [AVAssetTrackSegment new];
+        seg.empty = NO;
+        seg.sourceURL = [NSURL fileURLWithPath:vidPath];
+        seg.sourceTrackID = 1;
+        AVAssetTrack *tr = [AVAssetTrack new];
+        tr.trackID = 1;
+        tr.mediaType = @"vide";
+        tr.segments = @[seg];
+        a.tracks = @[tr];
+        return a;
+    };
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    gLastExplicitEditAt = 0;
+
+    // Session 1: Build 865 real startup flow -> 0.17s (16:9) placeholder -> 2nd 0.17s placeholder -> real 28.57s (4:3) project!
+    UINavigationController *nav1 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc1 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav1.viewControllers = @[vc1];
+    vc1.navigationController = nav1;
+    _TtC12AlightMotion18ProjectPreviewView *preview1 =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc1.view addSubview:preview1];
+    AuditMockPlayer *p1 = [[AuditMockPlayer alloc] init];
+
+    AuditMockPlayerItem *ph1 = [[AuditMockPlayerItem alloc] initWithAsset:makePlaceholderAsset()];
+    AVMutableVideoComposition *phComp = [AVMutableVideoComposition videoComposition];
+    phComp.renderSize = CGSizeMake(1280, 720); // 16:9 placeholder aspect!
+    phComp.frameDuration = CMTimeMake(1, 30);
+    phComp.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    ph1.mockComp = phComp;
+    p1.mockItem = ph1;
+    [preview1.playerLayer setPlayer:p1];
+    [vc1 viewWillAppear:NO];
+    drainMainRunLoop(0.02);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    // Must NOT lock fingerprint resolution or mark edited on 0.17s placeholder!
+    assert(gActiveProjectFingerprint == nil);
+    assert(gSessionFingerprintResolveScheduled == NO);
+    assert(gSessionEditedSinceBaseline == NO);
+
+    // 2nd 0.17s placeholder replace -> still clean
+    AuditMockPlayerItem *ph2 = [[AuditMockPlayerItem alloc] initWithAsset:makePlaceholderAsset()];
+    ph2.mockComp = phComp;
+    [p1 replaceCurrentItemWithPlayerItem:ph2];
+    assert(gSessionEditedSinceBaseline == NO);
+
+    // Real 28.566s (4:3) project item arrives -> hydrates cleanly WITHOUT false durChanged/aspectChanged!
+    AuditMockPlayerItem *real1 = [[AuditMockPlayerItem alloc] initWithAsset:makeRealAsset(28.566)];
+    AVMutableVideoComposition *realComp = [AVMutableVideoComposition videoComposition];
+    realComp.renderSize = CGSizeMake(1440, 1080); // 4:3 real aspect!
+    realComp.frameDuration = CMTimeMake(1, 30);
+    realComp.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    real1.mockComp = realComp;
+    [p1 replaceCurrentItemWithPlayerItem:real1];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gSessionEditedSinceBaseline == NO);
+    assert(gActiveProjectFingerprint.length == 64);
+
+    // Seed 6 frames & exit -> parked & saved to disk!
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid1 = gProjectSessionID;
+    uint64_t gen1 = gCacheGenerationLocked;
+    uint64_t tok1 = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg1 = atomic_load(&gAppForegroundEpoch);
+    for (int i = 0; i < 6; i++) {
+        assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(i * 3, gen1), sid1, gen1, tok1, fg1, YES, kAMCacheMaxBytesNormal));
+    }
+    vc1.navigationController = nil;
+    vc1.isMovingFromParentViewController = YES;
+    [vc1 viewDidDisappear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gParkedCacheSnapshot != nil && gParkedCacheSnapshot.frames.count == 6);
+
+    // Session 2: Re-enter via exact same 0.17s (16:9) placeholder -> real 28.566s (4:3) item -> ALL 6 frames restored!
+    UINavigationController *nav2 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc2 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav2.viewControllers = @[vc2];
+    vc2.navigationController = nav2;
+    _TtC12AlightMotion18ProjectPreviewView *preview2 =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc2.view addSubview:preview2];
+    AuditMockPlayer *p2 = [[AuditMockPlayer alloc] init];
+    AuditMockPlayerItem *ph3 = [[AuditMockPlayerItem alloc] initWithAsset:makePlaceholderAsset()];
+    ph3.mockComp = phComp;
+    p2.mockItem = ph3;
+    [preview2.playerLayer setPlayer:p2];
+    [vc2 viewWillAppear:NO];
+    AuditMockPlayerItem *real2 = [[AuditMockPlayerItem alloc] initWithAsset:makeRealAsset(28.566)];
+    real2.mockComp = realComp;
+    [p2 replaceCurrentItemWithPlayerItem:real2];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gSessionEditedSinceBaseline == NO);
+    assert(gFrameCache.count == 6);
+
+    // Negative: real duration change AFTER project hydrated (28.57s -> 35.0s) MUST mark edited & clear cache!
+    AuditMockPlayerItem *edited = [[AuditMockPlayerItem alloc] initWithAsset:makeRealAsset(35.0)];
+    edited.mockComp = realComp;
+    [p2 replaceCurrentItemWithPlayerItem:edited];
+    assert(gSessionEditedSinceBaseline == YES);
+    assert(gFrameCache.count == 0);
+
+    vc2.navigationController = nil;
+    vc2.isMovingFromParentViewController = YES;
+    [vc2 viewDidDisappear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
+
+    gAuditProjectLibraryDirOverride = nil;
+    gAuditDiskCacheDirOverride = nil;
+    gAuditRendererIdentityOverride = nil;
+    gAuditCloudEffectsStateProviderSet = NO;
+    gAuditCloudEffectsStateProvider = nil;
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS [V17-PLACEHOLDER-HYDRATION]: 0.17s (16:9) startup placeholder hydrates cleanly to 28.57s (4:3) with full restore, while real duration edit still invalidates\n");
+}
+
+static void test_v17_mem_warn_preserves_deferred_duration_during_playback_and_internal_resume_scale(void) {
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AVURLAsset.class, @selector(loadValuesAsynchronouslyForKeys:completionHandler:),
+                         (IMP)hooked_AVURLAsset_loadValuesAsync, (IMP *)&orig_AVURLAsset_loadValuesAsync);
+
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *preview =
+        [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:preview];
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/v17_mw.mp4"] options:nil];
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:asset];
+    _TtC12AlightMotion17AMCompInstruction *ins = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1920, 1080);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[ins];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [preview.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    // 1) Active playback: defer duration load -> memory.warning MUST NOT flush it mid-playback!
+    [player setRate:1.0f];
+    AMEditorPerfRequestScale(0.50f, YES);
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive && fabsf(gActiveScaledFactor - 0.50f) < 0.02f);
+
+    __block int fired = 0;
+    [asset loadValuesAsynchronouslyForKeys:@[@"duration"] completionHandler:^{
+        fired++;
+    }];
+    assert(fired == 0);
+    assert(gDeferredDurationLoads.count == 1);
+
+    AMEditorPerfHandleMemoryWarning();
+    drainMainRunLoop(0.06);
+    assert(fired == 0); // MUST stay deferred while actively playing!
+    assert(gDeferredDurationLoads.count == 1);
+
+    // 2) Internal bg-rebuild resume with fast recent render ring (4.5ms) MUST preserve active playback scale (0.50f)!
+    os_unfair_lock_lock(&gLiveStateLock);
+    for (int i = 0; i < 6; i++) gRecentRenderRingMS[i] = 4.5;
+    gRecentRenderRingCount = 6;
+    gInternalAutoResuming = YES;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    [player setRate:1.0f];
+    os_unfair_lock_lock(&gLiveStateLock);
+    gInternalAutoResuming = NO;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive && fabsf(gActiveScaledFactor - 0.50f) < 0.02f);
+
+    // 3) Paused memory.warning DOES flush any pending deferred duration loads cleanly!
+    os_unfair_lock_lock(&gLiveStateLock);
+    gUserWantsPlaying = NO;
+    player.mockRate = 0.0f;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    AMEditorPerfHandleMemoryWarning();
+    drainMainRunLoop(0.08);
+    assert(fired == 1);
+    assert(gDeferredDurationLoads.count == 0);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V17-MEMWARN-AND-INTERNAL-SCALE]: Active playback memory.warning preserves deferred duration loads & internal bg-resume keeps adaptive scale\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -4522,7 +5082,10 @@ int main(void) {
         test_v16_defer_local_duration_during_playback_and_flush(); fflush(stdout);
         test_v16_rebuild_keeps_play_scale_and_ist0_bounded_wait(); fflush(stdout);
         test_v16_project_fingerprint_cache_retention_and_invalidation(); fflush(stdout);
-        printf("ALL 22 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v17_output_dependency_fingerprint_cloud_renderer_font_image_and_fail_closed(); fflush(stdout);
+        test_v17_startup_placeholder_hydration_and_real_duration_edit_isolation(); fflush(stdout);
+        test_v17_mem_warn_preserves_deferred_duration_during_playback_and_internal_resume_scale(); fflush(stdout);
+        printf("ALL 25 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }

@@ -9,6 +9,7 @@ PERF_SRC = (ROOT / "AMProjExport" / "AMEditorPerformance.m").read_text(encoding=
 HOME_SRC = (ROOT / "AMProjExport" / "AMHomeUI.m").read_text(encoding="utf-8")
 EXPORT_SRC = (ROOT / "AMProjExport" / "AMProjExport.m").read_text(encoding="utf-8")
 CLOUD_SRC = (ROOT / "AMProjExport" / "AMCloudSync.m").read_text(encoding="utf-8")
+PLUGINS_SRC = (ROOT / "AMProjExport" / "AMCloudPlugins.m").read_text(encoding="utf-8")
 MAKEFILE = (ROOT / "AMProjExport" / "Makefile").read_text(encoding="utf-8")
 
 
@@ -198,14 +199,39 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfScheduleProjectFingerprintAndRestore",
             "AMEditorPerfWriteSnapshotToDiskAtomic",
             "AMEditorPerfReadSnapshotFromDiskMatchingFingerprint",
-            "AMFC0001",
-            "AMFCEND1",
-            "AMEditorPerformance v16 installed (Build 865)",
+            "AMFC0002",
+            "AMFCEND2",
+            "AMEditorPerformance v17 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
         # Ensure AVURLAsset safe-hook never touches AVAsset base class
         self.assertIn("AMEditorPerfSafeHook(AVURLAsset.class, @selector(loadValuesAsynchronouslyForKeys:completionHandler:)", PERF_SRC)
         self.assertNotIn("AMEditorPerfSafeHook(AVAsset.class, @selector(loadValuesAsynchronouslyForKeys:completionHandler:)", PERF_SRC)
+
+    def test_v17_complete_output_dependency_fingerprint_and_live_fixes(self):
+        for token in (
+            "AMEditorPerfComputeRendererIdentityDigest",
+            "AMEditorPerfComputeCloudEffectsIdentityDigest",
+            "AMEditorPerfMachOUUIDHexForHeader",
+            "AMEditorPerfHashLocalDependencyFile",
+            "AMProjectDepXMLScanner",
+            "AMEditorPerfResolveAndHashXMLDependencies",
+            "AMEditorPerfVerifyBaselineDependenciesStillMatch",
+            "AMEditorPerfOnCloudPluginsStateChanged",
+            "AMCloudPluginsActiveStateDidChangeNotification",
+            "snapshot_v2.bin",
+            "amfc_v2",
+            "initialPlaceholderHydration",
+            "kAMStartupPlaceholderMaxDur",
+            "AMEditorPerfHandleMemoryWarning",
+            "cache.fp_ok",
+            "cache.cloud_inv",
+            "cacheBar.attach",
+            "cacheBar.draw",
+            "app.bg",
+        ):
+            self.assertIn(token, PERF_SRC)
+        self.assertIn("AMCloudPluginsActiveStateDidChangeNotification", PLUGINS_SRC)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)

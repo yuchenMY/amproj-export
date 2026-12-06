@@ -1,4 +1,4 @@
-// 猫鹤 AM · 编辑器流畅度优化与 AE 风格分段预渲染引擎（v16）
+// 猫鹤 AM · 编辑器流畅度优化与 AE 风格分段预渲染引擎（v17）
 // 核心保证：
 // 1. 严格隔离导出（ShareVC / highQualityRendering / renderMode != preview 100% 原生透传，成片画质与错误上报零改动）。
 // 2. 安全子类 Hook（class_addMethod + class_replaceMethod + isKindOfClass 校验），绝不污染 UIViewController/AVAsset 等基类。
@@ -8,10 +8,12 @@
 // 6. 彻底修复 AUDIT-08：真实手势结束清理与暂停态高清恢复解耦，拖动结束紧接播放不残留 gInteracting / gTimelineFastScrolling。
 // 7. 退后台同步推进前台纪元、调度序号与缓存版本；自动续播严格受控，尊重所有用户/外设/切后台/片尾暂停。
 // 8. v11-v15 根治预渲染归属丢标、换项归零误 seek 与后台重建来源校验。
-// 9. v16 根治实机首遍播放固定点停顿与退出工程缓存丢失：
-//    - 根治 Build 865 VideoManager 在播放/拖动滚动时间轴时对本地 file:// 资产异步加载 duration 触发的无意义 SceneComp 整项重建（播放/拖动期延迟 completion 至停播/松手/切页/导出再有序派发，实现首遍 0 重建、0ms 无中断连播）；
-//    - 修复真实重建后 item.set_comp 覆写播放降清倍率回 1.00 与 ist=0 临时读回 0.00 误发 retry seek；
-//    - 实现严格基于「唯一工程 XML 全文 SHA-256 + AVComposition 轨段/素材摘要」强指纹校验的退出工程缓存保留（RAM 停靠秒恢复 + 原子磁盘快照），编辑/换工程/歧义/低内存 100% 严格隔离失效。
+// 9. v16 根治实机首遍播放固定点停顿与退出工程缓存保留框架。
+// 10. v17 完备输出依赖指纹与实机遥测确认缺陷收敛：
+//    - 跨退出/跨进程预渲染缓存指纹升级至 amfc_v2：绑定工程 XML SHA-256、全部非音视频及音视频外部资源内容哈希（字体/图片/视频/音频等，无法可靠解析或校验一律 fail-closed 拒绝复用）、云效果/插件目录实现版本摘要及主动失效通知、渲染器/App/Dylib Mach-O UUID 与构建身份；
+//    - 修复实机进工程 0.17s 初始占位项误锁指纹并误判 durChanged/aspectChanged 导致缓存无法落盘恢复的问题；
+//    - 修复播放期收到 memory.warning 误冲刷 vm.defer_duration 及内部重建续播 play.start 覆盖播放倍率问题；
+//    - 补齐 app.bg / cache.fp_ok / cacheBar.attach / cacheBar.draw 轻量化可观测性事件。
 
 #import "AMEditorPerformance.h"
 #import "AMProjBetaDiagnostics.h"
@@ -24,12 +26,16 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <compression.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 #import <pthread.h>
 #import <stdatomic.h>
+#import <sys/stat.h>
 
 static BOOL AMEditorPerfRuntimeIsBuild865(void) {
     static BOOL is865 = NO;
@@ -108,11 +114,17 @@ static uint64_t AMEditorPerfMemoryFootprintBytes(void) {
 @implementation AMDeferredDurationLoad
 @end
 
-// v16: 强指纹绑定的不可变预渲染帧停靠快照（仅纯 NSData 与标量，绝不持有 AVPlayer/UIView/CVPixelBuffer）
+// v17: 强输出依赖指纹绑定的不可变预渲染帧停靠快照（仅纯 NSData 与标量，绝不持有 AVPlayer/UIView/CVPixelBuffer）
 @interface AMParkedFrameSnapshot : NSObject
 @property (nonatomic, copy) NSString *fingerprint;
 @property (nonatomic, copy) NSString *xmlPath;
 @property (nonatomic, copy) NSString *xmlSHA256;
+@property (nonatomic, copy) NSString *cloudDigest;
+@property (nonatomic, copy) NSString *rendererDigest;
+@property (nonatomic, copy) NSString *depDigest;
+@property (nonatomic, copy) NSString *xmlDepsDigest;
+@property (nonatomic, copy) NSArray<NSString *> *depPaths;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *avTrackPaths;
 @property (nonatomic, assign) double fps;
 @property (nonatomic, assign) double duration;
 @property (nonatomic, assign) CGSize renderSize;
@@ -128,6 +140,8 @@ static const void *kAMRequestIngressTicketKey = &kAMRequestIngressTicketKey;
 static const void *kAMTimelineCacheBarAssocKey = &kAMTimelineCacheBarAssocKey;
 static const void *kAMInstrBaseScaleAssocKey = &kAMInstrBaseScaleAssocKey;
 static const void *kAMObjectOwnerSessionAssocKey = &kAMObjectOwnerSessionAssocKey;
+static _Atomic BOOL gSessionCacheBarDrawLogged = false;
+static void AMEditorPerfTraceEvent(NSString *eventName, NSString * _Nullable extraDetail);
 
 // MARK: - AE 风格时间线缓存进度条（翡翠绿高清缓存 #22E58B + 天青流畅缓存 #38BDF8）
 
@@ -211,6 +225,13 @@ static void AMTimelineCacheBarDrawSegments(CGContextRef ctx,
     AMTimelineCacheBarDrawSegments(
         ctx, self.cachedFrames, totalFrames, w, h,
         [UIColor colorWithRed:0x22 / 255.0 green:0xE5 / 255.0 blue:0x8B / 255.0 alpha:0.96].CGColor);
+    if (!atomic_exchange(&gSessionCacheBarDrawLogged, true)) {
+        AMEditorPerfTraceEvent(@"cacheBar.draw",
+                               [NSString stringWithFormat:@"w=%.0f h=%.1f hq=%lu drf=%lu",
+                                (double)w, (double)h,
+                                (unsigned long)self.cachedFrames.count,
+                                (unsigned long)self.draftCachedFrames.count]);
+    }
 }
 
 @end
@@ -271,17 +292,31 @@ static double gCachedDurationSec = 0.0;
 static CGSize gCachedRenderSize = {0, 0};
 static int gDetectedScaleMode = 0; // 0=unknown, 1=float+double, 2=float+float, 3=double+double
 
-// v16: 强指纹与跨退出同工程缓存保留状态（全部严格在 gCacheLock 保护下读写，绝不与 gLiveStateLock 嵌套）
+// v17: 强输出依赖指纹与跨退出同工程缓存保留状态（全部严格在 gCacheLock 保护下读写，绝不与 gLiveStateLock 嵌套）
 static NSString *gActiveProjectFingerprint = nil;
+static NSString *gActiveProjectXMLName = nil;
 static NSString *gActiveProjectXMLPath = nil;
 static NSString *gActiveProjectBaselineXMLHash = nil;
+static NSString *gActiveProjectCloudDigest = nil;
+static NSString *gActiveProjectRendererDigest = nil;
+static NSString *gActiveProjectDepDigest = nil;
+static NSArray<NSString *> *gActiveProjectDepPaths = nil;
+static NSString *gActiveProjectXMLDepsDigest = nil;
+static NSDictionary<NSString *, NSString *> *gActiveProjectAVTrackPaths = nil;
+static NSString *gLastObservedCloudEffectsDigest = nil;
 static uint64_t gSessionBaseGeneration = 0;
 static BOOL gSessionEditedSinceBaseline = NO;
 static BOOL gSessionSnapshotRestored = NO;
 static BOOL gSessionFingerprintResolveScheduled = NO;
+static BOOL gSessionCacheBarAttachLogged = NO;
+static BOOL gSessionCacheBarMissLogged = NO;
 static AMParkedFrameSnapshot *gParkedCacheSnapshot = nil;
 static NSString *gAuditProjectLibraryDirOverride = nil;
 static NSString *gAuditDiskCacheDirOverride = nil;
+static NSString *gAuditRendererIdentityOverride = nil;
+static BOOL gAuditCloudEffectsStateProviderSet = NO;
+static NSDictionary<NSString *, id> * _Nullable (^gAuditCloudEffectsStateProvider)(void) = nil;
+static const double kAMStartupPlaceholderMaxDur = 0.25;
 static _Atomic uint64_t gStatDeferredDurationLoads = 0;
 static _Atomic uint64_t gStatRestoredFrames = 0;
 
@@ -527,6 +562,17 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
 static void AMEditorPerfArchiveCacheSnapshotIfSafe(BOOL forBackground);
 static void AMEditorPerfDiscardAllPersistentSnapshotsForProject(NSString * _Nullable fingerprint,
                                                                 NSString * _Nullable xmlPath);
+static void AMEditorPerfOnCloudPluginsStateChanged(void);
+static NSString *AMEditorPerfComputeRendererIdentityDigest(void);
+static NSString * _Nullable AMEditorPerfComputeCloudEffectsIdentityDigest(BOOL *validOut);
+static BOOL AMEditorPerfVerifyBaselineDependenciesStillMatch(NSString * _Nullable xmlPath,
+                                                             NSString * _Nullable baselineXMLHash,
+                                                             NSString * _Nullable baselineCloudDigest,
+                                                             NSString * _Nullable baselineRendererDigest,
+                                                             NSArray<NSString *> * _Nullable depPaths,
+                                                             NSString * _Nullable baselineDepDigest,
+                                                             NSString * _Nullable baselineXMLDepsDigest,
+                                                             NSDictionary<NSString *, NSString *> * _Nullable avTrackPaths);
 static void AMEditorPerfSafeHook(Class cls, SEL sel, IMP replacement, IMP *origOut);
 static void hooked_AMCompositor_startRequest(id self, SEL _cmd, AVAsynchronousVideoCompositionRequest *request);
 
@@ -958,7 +1004,7 @@ static BOOL AMEditorPerfTryCommitFrameEntry(AMCachedPreviewFrame *entry,
     return committed;
 }
 
-// MARK: - v16 强指纹校验的同工程退出缓存保留（RAM 停靠秒恢复 + 原子磁盘快照，编辑/换工程/歧义 100% 严格失效）
+// MARK: - v17 完备输出依赖强指纹的跨退出/跨进程缓存保留（含渲染器身份、云效果/插件版本与非音视频外部资源内容校验，fail-closed）
 
 static NSString * _Nullable AMEditorPerfSHA256HexOfBytes(const void *bytes, size_t len) {
     if (!bytes && len > 0) return nil;
@@ -990,6 +1036,747 @@ static NSString * _Nullable AMEditorPerfSHA256HexOfFilePath(NSString * _Nullable
     NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
     if (!data || data.length < 32 || data.length > 16 * 1024 * 1024) return nil;
     return AMEditorPerfSHA256HexOfData(data);
+}
+
+static NSString * _Nullable AMEditorPerfMachOUUIDHexForHeader(const struct mach_header *hdr) {
+    if (!hdr) return nil;
+    const uint8_t *cmdPtr = NULL;
+    uint32_t ncmds = 0;
+    if (hdr->magic == MH_MAGIC_64) {
+        const struct mach_header_64 *h64 = (const struct mach_header_64 *)hdr;
+        ncmds = h64->ncmds;
+        cmdPtr = (const uint8_t *)(h64 + 1);
+    } else if (hdr->magic == MH_MAGIC) {
+        ncmds = hdr->ncmds;
+        cmdPtr = (const uint8_t *)(hdr + 1);
+    } else {
+        return nil;
+    }
+    for (uint32_t i = 0; i < ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmdPtr;
+        if (!lc->cmdsize) break;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *uc = (const struct uuid_command *)lc;
+            static const char kHex[] = "0123456789abcdef";
+            char out[33];
+            for (int b = 0; b < 16; b++) {
+                out[b * 2] = kHex[(uc->uuid[b] >> 4) & 0x0F];
+                out[b * 2 + 1] = kHex[uc->uuid[b] & 0x0F];
+            }
+            out[32] = '\0';
+            return [NSString stringWithUTF8String:out];
+        }
+        cmdPtr += lc->cmdsize;
+    }
+    return nil;
+}
+
+static NSString *AMEditorPerfComputeBundledEffectsDigest(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURL *resURL = NSBundle.mainBundle.resourceURL;
+        NSURL *fxURL = resURL ? [resURL URLByAppendingPathComponent:@"BuiltinEffects" isDirectory:YES] : nil;
+        BOOL isDir = NO;
+        if (!fxURL.path.length || ![NSFileManager.defaultManager fileExistsAtPath:fxURL.path isDirectory:&isDir] || !isDir) {
+            cached = @"none";
+            return;
+        }
+        NSString *rootPath = fxURL.URLByStandardizingPath.path;
+        NSString *prefix = [rootPath stringByAppendingString:@"/"];
+        NSMutableArray<NSString *> *entries = [NSMutableArray array];
+        NSDirectoryEnumerator<NSURL *> *en = [NSFileManager.defaultManager
+            enumeratorAtURL:fxURL
+            includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+            options:NSDirectoryEnumerationSkipsHiddenFiles
+            errorHandler:nil];
+        NSUInteger count = 0;
+        for (NSURL *u in en) {
+            if (count >= 4096) break;
+            NSNumber *isReg = nil;
+            if (![u getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil] || !isReg.boolValue) continue;
+            NSString *full = u.URLByStandardizingPath.path;
+            if (![full hasPrefix:prefix]) continue;
+            NSString *rel = [full substringFromIndex:prefix.length];
+            struct stat st;
+            if (stat(full.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+                [entries addObject:[NSString stringWithFormat:@"%@:%llu:%ld.%09ld",
+                                    rel, (unsigned long long)st.st_size,
+                                    (long)st.st_mtimespec.tv_sec, (long)st.st_mtimespec.tv_nsec]];
+                count++;
+            }
+        }
+        [entries sortUsingSelector:@selector(compare:)];
+        cached = AMEditorPerfSHA256HexOfString([entries componentsJoinedByString:@"\n"]) ?: @"empty";
+    });
+    return cached ?: @"none";
+}
+
+static NSString *AMEditorPerfComputeRendererIdentityDigest(void) {
+    if (gAuditRendererIdentityOverride.length > 0) {
+        return AMEditorPerfSHA256HexOfString([@"audit_renderer|" stringByAppendingString:gAuditRendererIdentityOverride]) ?: @"";
+    }
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSDictionary *info = NSBundle.mainBundle.infoDictionary ?: @{};
+        NSString *bundleID = [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class] ? info[@"CFBundleIdentifier"] : @"";
+        NSString *shortVer = [info[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? info[@"CFBundleShortVersionString"] : @"";
+        NSString *bundleVer = [info[@"CFBundleVersion"] isKindOfClass:NSString.class] ? info[@"CFBundleVersion"] : @"";
+        NSString *relCode = info[@"AMProjReleaseCode"] ? [NSString stringWithFormat:@"%@", info[@"AMProjReleaseCode"]] : @"";
+        NSString *relBuild = [info[@"AMProjReleaseBuild"] isKindOfClass:NSString.class] ? info[@"AMProjReleaseBuild"] : @"";
+        NSString *relDate = [info[@"AMProjReleaseDate"] isKindOfClass:NSString.class] ? info[@"AMProjReleaseDate"] : @"";
+        NSString *libProt = [info[@"AMLibraryProtection"] isKindOfClass:NSString.class] ? info[@"AMLibraryProtection"] : @"";
+#ifdef AMPROJ_RELEASE_CODE
+        long compiledRelCode = (long)(AMPROJ_RELEASE_CODE);
+#else
+        long compiledRelCode = 0;
+#endif
+#ifdef AMPROJ_CLIENT_BUILD_ID
+        NSString *compiledBuild = @AMPROJ_CLIENT_BUILD_ID;
+#else
+        NSString *compiledBuild = @"dev";
+#endif
+#ifdef AMPROJ_CLIENT_RELEASE_DATE
+        NSString *compiledDate = @AMPROJ_CLIENT_RELEASE_DATE;
+#else
+        NSString *compiledDate = @"0";
+#endif
+        NSString *osVer = NSProcessInfo.processInfo.operatingSystemVersionString ?: @"";
+        NSString *appUUID = AMEditorPerfMachOUUIDHexForHeader(_dyld_get_image_header(0)) ?: @"no_app_uuid";
+        NSString *dylibUUID = @"no_dylib_uuid";
+        Dl_info dlInfo;
+        if (dladdr((const void *)&AMEditorPerformanceInstall, &dlInfo) != 0 && dlInfo.dli_fbase != NULL) {
+            dylibUUID = AMEditorPerfMachOUUIDHexForHeader((const struct mach_header *)dlInfo.dli_fbase) ?: @"no_dylib_uuid";
+        }
+        NSString *bundledFx = AMEditorPerfComputeBundledEffectsDigest();
+        NSString *raw = [NSString stringWithFormat:
+            @"amfc_v2|bid=%@|sv=%@|bv=%@|rc=%@|rb=%@|rd=%@|lp=%@|crc=%ld|cb=%@|cd=%@|os=%@|au=%@|du=%@|bfx=%@",
+            bundleID, shortVer, bundleVer, relCode, relBuild, relDate, libProt,
+            compiledRelCode, compiledBuild, compiledDate, osVer, appUUID, dylibUUID, bundledFx];
+        cached = AMEditorPerfSHA256HexOfString(raw) ?: @"";
+    });
+    return cached ?: @"";
+}
+
+static NSDictionary<NSString *, id> * _Nullable AMEditorPerfQueryLiveCloudPluginsState(void) {
+    if (gAuditCloudEffectsStateProviderSet) {
+        return gAuditCloudEffectsStateProvider ? gAuditCloudEffectsStateProvider() : nil;
+    }
+    typedef NSDictionary<NSString *, id> * _Nullable (*AMCloudStateFn)(void);
+    static AMCloudStateFn sCloudStateFn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sCloudStateFn = (AMCloudStateFn)dlsym(RTLD_DEFAULT, "AMCloudPluginsCurrentState");
+    });
+    return sCloudStateFn ? sCloudStateFn() : nil;
+}
+
+static NSString * _Nullable AMEditorPerfComputeCloudEffectsIdentityDigest(BOOL *validOut) {
+    if (validOut) *validOut = NO;
+    NSDictionary<NSString *, id> *state = AMEditorPerfQueryLiveCloudPluginsState();
+    if (!state) {
+        if (validOut) *validOut = YES;
+        return AMEditorPerfSHA256HexOfString(@"amcloud_v2|state=none");
+    }
+    if (![state isKindOfClass:NSDictionary.class]) {
+        return nil;
+    }
+    id protoObj = state[@"protocol_version"];
+    id revObj = state[@"catalog_revision"];
+    NSString *releaseID = [state[@"release_id"] isKindOfClass:NSString.class] ? state[@"release_id"] : @"";
+    NSString *releaseSHA = [state[@"sha256"] isKindOfClass:NSString.class] ? [state[@"sha256"] lowercaseString] : @"";
+    NSString *bundledFP = [state[@"bundled_effects_fingerprint"] isKindOfClass:NSString.class]
+        ? [state[@"bundled_effects_fingerprint"] lowercaseString] : @"";
+    id countObj = state[@"effect_count"];
+    id pluginsObj = state[@"plugins"];
+
+    BOOL hasAnchor = (pluginsObj != nil) || (releaseID.length > 0) || (revObj != nil) || (releaseSHA.length > 0);
+    if (!hasAnchor) {
+        return nil;
+    }
+
+    NSMutableArray<NSString *> *pluginDescs = [NSMutableArray array];
+    if (pluginsObj != nil) {
+        if (![pluginsObj isKindOfClass:NSArray.class]) {
+            return nil;
+        }
+        for (id item in (NSArray *)pluginsObj) {
+            if (![item isKindOfClass:NSDictionary.class]) return nil;
+            NSDictionary *p = (NSDictionary *)item;
+            NSString *pid = [p[@"id"] isKindOfClass:NSString.class] ? p[@"id"] : @"";
+            NSString *vid = [p[@"version_id"] isKindOfClass:NSString.class] ? p[@"version_id"] : @"";
+            NSString *sha = [p[@"sha256"] isKindOfClass:NSString.class] ? [p[@"sha256"] lowercaseString] : @"";
+            if (!pid.length || !vid.length || !sha.length) return nil;
+            NSString *kind = [p[@"kind"] isKindOfClass:NSString.class] ? p[@"kind"] : @"custom_plugin";
+            NSString *eid = [p[@"effect_id"] isKindOfClass:NSString.class] ? p[@"effect_id"] : @"";
+            NSString *tp = [p[@"target_path"] isKindOfClass:NSString.class] ? p[@"target_path"] : @"";
+            BOOL lpo = [p[@"legacy_path_override"] respondsToSelector:@selector(boolValue)] && [p[@"legacy_path_override"] boolValue];
+            [pluginDescs addObject:[NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%d",
+                                    pid, vid, sha, kind, eid, tp, lpo ? 1 : 0]];
+        }
+        [pluginDescs sortUsingSelector:@selector(compare:)];
+    }
+
+    NSMutableString *raw = [NSMutableString stringWithFormat:
+        @"amcloud_v2|state=active|proto=%@|rev=%@|rel=%@|rsha=%@|bfp=%@|cnt=%@",
+        protoObj ?: @"", revObj ?: @"", releaseID, releaseSHA, bundledFP, countObj ?: @""];
+    for (NSString *desc in pluginDescs) {
+        [raw appendFormat:@"|P:%@", desc];
+    }
+    NSString *digest = AMEditorPerfSHA256HexOfString(raw);
+    if (digest.length == 64 && validOut) *validOut = YES;
+    return digest;
+}
+
+static BOOL AMEditorPerfIsLargeAVExtension(NSString *extLower) {
+    if (!extLower.length) return NO;
+    return [extLower isEqualToString:@"mp4"] || [extLower isEqualToString:@"mov"] ||
+           [extLower isEqualToString:@"m4v"] || [extLower isEqualToString:@"mp3"] ||
+           [extLower isEqualToString:@"m4a"] || [extLower isEqualToString:@"wav"] ||
+           [extLower isEqualToString:@"aac"] || [extLower isEqualToString:@"aiff"];
+}
+
+// 强内容指纹：对所有非音视频资源（字体 .ttf/.otf/.ttc、图片 .png/.jpg/.webp、配置/着色器等 <= 64MB）及 <= 16MB 音视频
+// 执行 100% 全文件流式 SHA-256（仅占 64KB 栈/堆缓冲，杜绝同大小同秒替换碰撞）；
+// 对 > 16MB 大视频执行 size + 纳秒级 mtime + inode + 首/中/尾各 256KB SHA-256；无法读取一律返回 nil（fail-closed）。
+static NSString * _Nullable AMEditorPerfHashLocalDependencyFile(NSString * _Nullable path, BOOL isAVKind) {
+    if (!path.length) return nil;
+    const char *cpath = path.fileSystemRepresentation;
+    if (!cpath || !cpath[0]) return nil;
+
+    struct stat st;
+    if (stat(cpath, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+    uint64_t fSize = (uint64_t)st.st_size;
+
+    FILE *fp = fopen(cpath, "rb");
+    if (!fp) return nil;
+
+    static const char kHex[] = "0123456789abcdef";
+    uint64_t fullLimit = isAVKind ? (16ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
+    BOOL fullHash = (fSize <= fullLimit);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t *buf = (uint8_t *)malloc(65536);
+    if (!buf) {
+        fclose(fp);
+        return nil;
+    }
+
+    BOOL ioOK = YES;
+    if (fullHash) {
+        uint64_t totalRead = 0;
+        while (totalRead < fSize) {
+            size_t want = (size_t)MIN((uint64_t)65536, fSize - totalRead);
+            size_t got = fread(buf, 1, want, fp);
+            if (got == 0) {
+                ioOK = NO;
+                break;
+            }
+            CC_SHA256_Update(&ctx, buf, (CC_LONG)got);
+            totalRead += (uint64_t)got;
+        }
+        if (totalRead != fSize || ferror(fp)) ioOK = NO;
+    } else {
+        const uint64_t sampleSpan = 262144ULL; // 256 KB
+        uint64_t offsets[3] = {
+            0ULL,
+            (fSize > sampleSpan) ? ((fSize - sampleSpan) / 2ULL) : 0ULL,
+            (fSize > sampleSpan) ? (fSize - sampleSpan) : 0ULL
+        };
+        for (int s = 0; s < 3 && ioOK; s++) {
+            if (fseeko(fp, (off_t)offsets[s], SEEK_SET) != 0) {
+                ioOK = NO;
+                break;
+            }
+            uint64_t remain = MIN(sampleSpan, fSize - offsets[s]);
+            while (remain > 0) {
+                size_t want = (size_t)MIN((uint64_t)65536, remain);
+                size_t got = fread(buf, 1, want, fp);
+                if (got == 0) {
+                    ioOK = NO;
+                    break;
+                }
+                CC_SHA256_Update(&ctx, buf, (CC_LONG)got);
+                remain -= (uint64_t)got;
+            }
+        }
+        if (ferror(fp)) ioOK = NO;
+    }
+    free(buf);
+    fclose(fp);
+    if (!ioOK) return nil;
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        hex[i * 2] = kHex[(digest[i] >> 4) & 0x0F];
+        hex[i * 2 + 1] = kHex[digest[i] & 0x0F];
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    NSString *hexStr = [NSString stringWithUTF8String:hex];
+    if (fullHash) {
+        return [NSString stringWithFormat:@"full:%llu:%@", (unsigned long long)fSize, hexStr];
+    }
+    return [NSString stringWithFormat:@"sampled:%llu:%ld.%09ld:%llu:%@",
+            (unsigned long long)fSize,
+            (long)st.st_mtimespec.tv_sec,
+            (long)st.st_mtimespec.tv_nsec,
+            (unsigned long long)st.st_ino,
+            hexStr];
+}
+
+static BOOL AMEditorPerfIsSafeFlatFilename(NSString * _Nullable name) {
+    if (!name.length || name.length > 255) return NO;
+    if ([name isEqualToString:@"."] || [name isEqualToString:@".."] ||
+        [name containsString:@"/"] || [name containsString:@"\\"] ||
+        ![name.lastPathComponent isEqualToString:name]) {
+        return NO;
+    }
+    return ([name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound);
+}
+
+static NSString * _Nullable AMEditorPerfExtractAMInternalFilename(NSString *ref) {
+    NSURLComponents *comps = [NSURLComponents componentsWithString:ref];
+    if (!comps || ![comps.scheme.lowercaseString isEqualToString:@"am-internal"] ||
+        comps.host.length || comps.user.length || comps.password.length ||
+        comps.port || comps.query != nil || comps.fragment != nil) {
+        return nil;
+    }
+    NSString *p = comps.percentEncodedPath.stringByRemovingPercentEncoding ?: comps.path;
+    while ([p hasPrefix:@"/"]) p = [p substringFromIndex:1];
+    return (AMEditorPerfIsSafeFlatFilename(p) && p.pathExtension.length > 0) ? p : nil;
+}
+
+static NSString * _Nullable AMEditorPerfExtractImportedFontFilename(NSString *ref) {
+    NSURLComponents *comps = [NSURLComponents componentsWithString:ref];
+    if (!comps || comps.scheme.length || comps.host.length ||
+        comps.user.length || comps.password.length || comps.port || comps.fragment != nil) {
+        return nil;
+    }
+    NSString *p = comps.percentEncodedPath.stringByRemovingPercentEncoding ?: comps.path;
+    while ([p hasPrefix:@"/"]) p = [p substringFromIndex:1];
+    if (![p isEqualToString:@"imported"] || comps.queryItems.count != 1) return nil;
+    NSURLQueryItem *q = comps.queryItems.firstObject;
+    if (![q.name isEqualToString:@"name"] || !q.value.length) return nil;
+    NSString *fn = q.value.stringByRemovingPercentEncoding ?: q.value;
+    return AMEditorPerfIsSafeFlatFilename(fn) ? fn : nil;
+}
+
+@interface AMProjectDepXMLScanner : NSObject <NSXMLParserDelegate>
+@property (nonatomic, strong) NSMutableOrderedSet<NSString *> *effectIDs;
+@property (nonatomic, strong) NSMutableOrderedSet<NSString *> *depKeys;
+@property (nonatomic, assign) BOOL parseFailed;
+@end
+
+@implementation AMProjectDepXMLScanner
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _effectIDs = [NSMutableOrderedSet orderedSet];
+        _depKeys = [NSMutableOrderedSet orderedSet];
+    }
+    return self;
+}
+
+- (void)parser:(NSXMLParser *)parser
+didStartElement:(NSString *)elementName
+  namespaceURI:(NSString *)namespaceURI
+ qualifiedName:(NSString *)qName
+    attributes:(NSDictionary<NSString *, NSString *> *)attributeDict {
+    (void)parser; (void)namespaceURI; (void)qName;
+    if ([elementName caseInsensitiveCompare:@"effect"] == NSOrderedSame) {
+        NSString *eid = [attributeDict[@"id"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (eid.length) [self.effectIDs addObject:eid];
+    }
+    static NSSet<NSString *> *sResourceAttrKeys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sResourceAttrKeys = [NSSet setWithArray:@[
+            @"uri", @"src", @"source", @"fillimage", @"fillvideo",
+            @"file", @"path", @"lut", @"shader", @"texture", @"mask"
+        ]];
+    });
+    for (NSString *rawKey in attributeDict) {
+        NSString *lk = rawKey.lowercaseString;
+        if ([lk isEqualToString:@"xmlns"] || [lk hasPrefix:@"xmlns:"] || [lk hasPrefix:@"xsi:"]) continue;
+        NSString *val = [attributeDict[rawKey] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!val.length) continue;
+        if ([lk isEqualToString:@"font"]) {
+            [self.depKeys addObject:[@"font|" stringByAppendingString:val]];
+            continue;
+        }
+        if ([sResourceAttrKeys containsObject:lk]) {
+            [self.depKeys addObject:[@"media|" stringByAppendingString:val]];
+            continue;
+        }
+        NSString *low = val.lowercaseString;
+        if ([low hasPrefix:@"am-internal:"] || [low hasPrefix:@"amproj:"] ||
+            [low hasPrefix:@"file://"] || [low hasPrefix:@"phasset-"] ||
+            [low hasPrefix:@"ph://"] || [low hasPrefix:@"assets-library://"] ||
+            [low hasPrefix:@"imported?name="]) {
+            [self.depKeys addObject:[@"attr|" stringByAppendingString:val]];
+        }
+    }
+}
+
+- (void)parser:(NSXMLParser *)parser parseErrorOccurred:(NSError *)parseError {
+    (void)parser; (void)parseError;
+    self.parseFailed = YES;
+}
+@end
+
+static NSString * _Nullable AMEditorPerfFindFlatFileInSearchDirs(NSString *filename,
+                                                                 NSArray<NSString *> *searchDirs,
+                                                                 NSDictionary<NSString *, NSString *> * _Nullable avTrackPathsByLowerName) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *dir in searchDirs) {
+        if (!dir.length) continue;
+        NSString *candidate = [dir stringByAppendingPathComponent:filename];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:candidate isDirectory:&isDir] && !isDir) {
+            return candidate;
+        }
+    }
+    // 大小写不敏感兜底（仅查明确给定目录的浅层文件，不递归扫全盘）
+    NSString *lowerTarget = filename.lowercaseString;
+    if (avTrackPathsByLowerName && avTrackPathsByLowerName[lowerTarget].length) {
+        NSString *avp = avTrackPathsByLowerName[lowerTarget];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:avp isDirectory:&isDir] && !isDir) {
+            return avp;
+        }
+    }
+    for (NSString *dir in searchDirs) {
+        if (!dir.length) continue;
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *item in items) {
+            if ([item caseInsensitiveCompare:filename] == NSOrderedSame) {
+                NSString *candidate = [dir stringByAppendingPathComponent:item];
+                BOOL isDir = NO;
+                if ([fm fileExistsAtPath:candidate isDirectory:&isDir] && !isDir) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static NSString * _Nullable AMEditorPerfComputeDepPathsDigest(NSArray<NSString *> *depPaths) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:depPaths.count];
+    for (NSString *p in depPaths) {
+        BOOL isAV = AMEditorPerfIsLargeAVExtension(p.pathExtension.lowercaseString);
+        NSString *h = AMEditorPerfHashLocalDependencyFile(p, isAV);
+        if (!h.length) return nil;
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", p, h]];
+    }
+    return AMEditorPerfSHA256HexOfString([parts componentsJoinedByString:@"\n"]);
+}
+
+static NSString * _Nullable AMEditorPerfResolveAndHashXMLDependencies(
+    NSData *xmlData,
+    NSString *xmlPath,
+    NSDictionary<NSString *, NSString *> * _Nullable avTrackPathsByLowerName,
+    NSString *libDir,
+    NSArray<NSString *> * __autoreleasing *resolvedPathsOut,
+    NSUInteger *effectCountOut,
+    NSString * __autoreleasing *failReasonOut) {
+    if (resolvedPathsOut) *resolvedPathsOut = @[];
+    if (effectCountOut) *effectCountOut = 0;
+    if (failReasonOut) *failReasonOut = nil;
+    if (!xmlData.length) {
+        if (failReasonOut) *failReasonOut = @"empty_xml";
+        return nil;
+    }
+
+    AMProjectDepXMLScanner *scanner = [[AMProjectDepXMLScanner alloc] init];
+    NSXMLParser *parser = [[NSXMLParser alloc] initWithData:xmlData];
+    parser.shouldProcessNamespaces = NO;
+    parser.shouldResolveExternalEntities = NO;
+    parser.delegate = scanner;
+    BOOL parsed = [parser parse];
+    if (!parsed || scanner.parseFailed) {
+        if (failReasonOut) *failReasonOut = @"xml_parse_failed";
+        return nil;
+    }
+    if (effectCountOut) *effectCountOut = scanner.effectIDs.count;
+
+    NSString *xmlDir = xmlPath.stringByDeletingLastPathComponent ?: @"";
+    NSMutableArray<NSString *> *mediaDirs = [NSMutableArray array];
+    NSMutableArray<NSString *> *fontDirs = [NSMutableArray array];
+    void (^addDir)(NSMutableArray<NSString *> *, NSString *) = ^(NSMutableArray<NSString *> *arr, NSString *d) {
+        if (d.length && ![arr containsObject:d]) [arr addObject:d];
+    };
+    if (libDir.length) {
+        addDir(mediaDirs, [libDir stringByAppendingPathComponent:@"project-dependencies"]);
+        addDir(mediaDirs, [libDir stringByAppendingPathComponent:@"dlfonts"]);
+        addDir(mediaDirs, [libDir stringByAppendingPathComponent:@"Fonts"]);
+        addDir(mediaDirs, libDir);
+        addDir(mediaDirs, [libDir stringByAppendingPathComponent:@"amproj-deps-backup"]);
+
+        addDir(fontDirs, [libDir stringByAppendingPathComponent:@"dlfonts"]);
+        addDir(fontDirs, [libDir stringByAppendingPathComponent:@"Fonts"]);
+        addDir(fontDirs, [libDir stringByAppendingPathComponent:@"project-dependencies"]);
+        addDir(fontDirs, libDir);
+        addDir(fontDirs, [libDir stringByAppendingPathComponent:@"amproj-deps-backup"]);
+    }
+    if (xmlDir.length) {
+        addDir(mediaDirs, xmlDir);
+        addDir(mediaDirs, [xmlDir stringByAppendingPathComponent:@"Media"]);
+        addDir(mediaDirs, [xmlDir stringByAppendingPathComponent:@"Assets"]);
+        addDir(mediaDirs, [xmlDir stringByAppendingPathComponent:@"Resources"]);
+        addDir(fontDirs, xmlDir);
+    }
+    if (!gAuditProjectLibraryDirOverride.length) {
+        NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docsDir.length) {
+            addDir(mediaDirs, docsDir);
+            addDir(fontDirs, [docsDir stringByAppendingPathComponent:@"Fonts"]);
+            addDir(fontDirs, docsDir);
+        }
+    } else if (libDir.length) {
+        NSString *siblingDocs = [libDir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Documents"];
+        BOOL isDir = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:siblingDocs isDirectory:&isDir] && isDir) {
+            addDir(mediaDirs, siblingDocs);
+            addDir(fontDirs, [siblingDocs stringByAppendingPathComponent:@"Fonts"]);
+            addDir(fontDirs, siblingDocs);
+        }
+    }
+
+    NSArray<NSString *> *sortedKeys = [scanner.depKeys.array sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *digestParts = [NSMutableArray arrayWithCapacity:sortedKeys.count + scanner.effectIDs.count];
+    NSMutableOrderedSet<NSString *> *resolvedPaths = [NSMutableOrderedSet orderedSet];
+
+    NSArray<NSString *> *sortedEffects = [scanner.effectIDs.array sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *eid in sortedEffects) {
+        [digestParts addObject:[@"FX:" stringByAppendingString:eid]];
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *entry in sortedKeys) {
+        NSRange sep = [entry rangeOfString:@"|"];
+        if (sep.location == NSNotFound) continue;
+        NSString *kind = [entry substringToIndex:sep.location];
+        NSString *ref = [entry substringFromIndex:sep.location + 1];
+        NSString *low = ref.lowercaseString;
+
+        // 1) 无法本地内容校验的远端/相册引用 -> 严格 fail-closed 拒绝跨会话复用！
+        if ([low hasPrefix:@"phasset-"] || [low hasPrefix:@"ph://"] ||
+            [low hasPrefix:@"assets-library://"] || [low hasPrefix:@"http://"] ||
+            [low hasPrefix:@"https://"]) {
+            if (failReasonOut) *failReasonOut = @"unresolved_dep:external_uri";
+            return nil;
+        }
+
+        // 2) am-internal:///<FILENAME>（图片/字体/视频/音频等全部容器依赖）
+        if ([low hasPrefix:@"am-internal:"]) {
+            NSString *fn = AMEditorPerfExtractAMInternalFilename(ref);
+            if (!fn.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:invalid_am_internal";
+                return nil;
+            }
+            NSString *found = AMEditorPerfFindFlatFileInSearchDirs(
+                fn,
+                [kind isEqualToString:@"font"] ? fontDirs : mediaDirs,
+                avTrackPathsByLowerName);
+            if (!found.length) {
+                if (failReasonOut) *failReasonOut = [kind isEqualToString:@"font"]
+                    ? @"unresolved_dep:am_internal_font" : @"unresolved_dep:am_internal_media";
+                return nil;
+            }
+            BOOL isAV = AMEditorPerfIsLargeAVExtension(found.pathExtension.lowercaseString);
+            NSString *fh = AMEditorPerfHashLocalDependencyFile(found, isAV);
+            if (!fh.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:unreadable_am_internal";
+                return nil;
+            }
+            [resolvedPaths addObject:found];
+            [digestParts addObject:[NSString stringWithFormat:@"DEP:%@:%@=%@", kind, ref, fh]];
+            continue;
+        }
+
+        // 3) imported?name=<FILENAME>（AM 导入自定义字体）
+        NSString *importedFont = AMEditorPerfExtractImportedFontFilename(ref);
+        if (importedFont.length || [low hasPrefix:@"imported?"]) {
+            if (!importedFont.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:invalid_imported_font";
+                return nil;
+            }
+            NSString *found = AMEditorPerfFindFlatFileInSearchDirs(importedFont, fontDirs, nil);
+            if (!found.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:imported_font_missing";
+                return nil;
+            }
+            NSString *fh = AMEditorPerfHashLocalDependencyFile(found, NO);
+            if (!fh.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:imported_font_unreadable";
+                return nil;
+            }
+            [resolvedPaths addObject:found];
+            [digestParts addObject:[NSString stringWithFormat:@"DEP:font:%@=%@", ref, fh]];
+            continue;
+        }
+
+        // 4) file:// 或绝对路径 /...
+        if ([low hasPrefix:@"file://"] || [ref hasPrefix:@"/"]) {
+            NSString *p = [low hasPrefix:@"file://"] ? [NSURL URLWithString:ref].path : ref;
+            BOOL isDir = NO;
+            if (!p.length || ![fm fileExistsAtPath:p isDirectory:&isDir] || isDir) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:file_missing";
+                return nil;
+            }
+            BOOL isAV = AMEditorPerfIsLargeAVExtension(p.pathExtension.lowercaseString);
+            NSString *fh = AMEditorPerfHashLocalDependencyFile(p, isAV);
+            if (!fh.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:file_unreadable";
+                return nil;
+            }
+            [resolvedPaths addObject:p];
+            [digestParts addObject:[NSString stringWithFormat:@"DEP:%@:%@=%@", kind, ref, fh]];
+            continue;
+        }
+
+        // 5) amproj:<rel>
+        if ([low hasPrefix:@"amproj:"]) {
+            NSString *rel = [ref substringFromIndex:7];
+            if (!AMEditorPerfIsSafeFlatFilename(rel)) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:invalid_amproj";
+                return nil;
+            }
+            NSString *found = AMEditorPerfFindFlatFileInSearchDirs(rel, mediaDirs, avTrackPathsByLowerName);
+            if (!found.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:amproj_missing";
+                return nil;
+            }
+            BOOL isAV = AMEditorPerfIsLargeAVExtension(found.pathExtension.lowercaseString);
+            NSString *fh = AMEditorPerfHashLocalDependencyFile(found, isAV);
+            if (!fh.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:amproj_unreadable";
+                return nil;
+            }
+            [resolvedPaths addObject:found];
+            [digestParts addObject:[NSString stringWithFormat:@"DEP:%@:%@=%@", kind, ref, fh]];
+            continue;
+        }
+
+        // 6) font 属性（自定义字体文件名或系统字体族名）
+        if ([kind isEqualToString:@"font"]) {
+            NSString *ext = ref.pathExtension.lowercaseString;
+            BOOL looksLikeFile = ([ext isEqualToString:@"ttf"] || [ext isEqualToString:@"otf"] ||
+                                  [ext isEqualToString:@"ttc"] || [ext isEqualToString:@"woff"] ||
+                                  [ext isEqualToString:@"woff2"] || [ref containsString:@"/"] ||
+                                  [ref containsString:@"\\"] || [ref containsString:@":"] ||
+                                  [ref containsString:@"?"]);
+            if (looksLikeFile) {
+                if (!AMEditorPerfIsSafeFlatFilename(ref)) {
+                    if (failReasonOut) *failReasonOut = @"unresolved_dep:unsafe_font";
+                    return nil;
+                }
+                NSString *found = AMEditorPerfFindFlatFileInSearchDirs(ref, fontDirs, nil);
+                if (found.length) {
+                    NSString *fh = AMEditorPerfHashLocalDependencyFile(found, NO);
+                    if (!fh.length) {
+                        if (failReasonOut) *failReasonOut = @"unresolved_dep:font_unreadable";
+                        return nil;
+                    }
+                    [resolvedPaths addObject:found];
+                    [digestParts addObject:[NSString stringWithFormat:@"DEP:font:%@=%@", ref, fh]];
+                    continue;
+                }
+                NSString *bundled = [NSBundle.mainBundle pathForResource:ref.stringByDeletingPathExtension ofType:ext];
+                if (bundled.length) {
+                    [digestParts addObject:[NSString stringWithFormat:@"DEP:bundled_font:%@", ref]];
+                    continue;
+                }
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:font_missing";
+                return nil;
+            }
+            // 无扩展名裸字体名：若容器字体目录中存在对应本地字体文件（如 dlfonts/MyFont.ttf），按本地文件哈希；否则按系统/内置字体名绑定（随 OS + App UUID 校验）
+            NSString *localFont = nil;
+            for (NSString *candName in @[ref, [ref stringByAppendingString:@".ttf"], [ref stringByAppendingString:@".otf"], [ref stringByAppendingString:@".ttc"]]) {
+                localFont = AMEditorPerfFindFlatFileInSearchDirs(candName, fontDirs, nil);
+                if (localFont.length) break;
+            }
+            if (localFont.length) {
+                NSString *fh = AMEditorPerfHashLocalDependencyFile(localFont, NO);
+                if (!fh.length) {
+                    if (failReasonOut) *failReasonOut = @"unresolved_dep:local_font_unreadable";
+                    return nil;
+                }
+                [resolvedPaths addObject:localFont];
+                [digestParts addObject:[NSString stringWithFormat:@"DEP:font:%@=%@", ref, fh]];
+            } else {
+                [digestParts addObject:[NSString stringWithFormat:@"DEP:sysfont:%@", ref]];
+            }
+            continue;
+        }
+
+        // 7) 其他 media/attr 属性：未知 scheme 或带扩展名但找不到本地文件 -> fail-closed
+        if ([ref containsString:@"://"]) {
+            if (failReasonOut) *failReasonOut = @"unresolved_dep:unknown_scheme";
+            return nil;
+        }
+        if (ref.pathExtension.length > 0 && AMEditorPerfIsSafeFlatFilename(ref)) {
+            NSString *found = AMEditorPerfFindFlatFileInSearchDirs(ref, mediaDirs, avTrackPathsByLowerName);
+            if (!found.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:media_missing";
+                return nil;
+            }
+            BOOL isAV = AMEditorPerfIsLargeAVExtension(found.pathExtension.lowercaseString);
+            NSString *fh = AMEditorPerfHashLocalDependencyFile(found, isAV);
+            if (!fh.length) {
+                if (failReasonOut) *failReasonOut = @"unresolved_dep:media_unreadable";
+                return nil;
+            }
+            [resolvedPaths addObject:found];
+            [digestParts addObject:[NSString stringWithFormat:@"DEP:%@:%@=%@", kind, ref, fh]];
+        } else {
+            [digestParts addObject:[NSString stringWithFormat:@"DEP:lit:%@:%@", kind, ref]];
+        }
+    }
+
+    NSArray<NSString *> *sortedPaths = [resolvedPaths.array sortedArrayUsingSelector:@selector(compare:)];
+    if (resolvedPathsOut) *resolvedPathsOut = sortedPaths;
+    return AMEditorPerfSHA256HexOfString([digestParts componentsJoinedByString:@"\n"]);
+}
+
+static BOOL AMEditorPerfVerifyBaselineDependenciesStillMatch(NSString * _Nullable xmlPath,
+                                                             NSString * _Nullable baselineXMLHash,
+                                                             NSString * _Nullable baselineCloudDigest,
+                                                             NSString * _Nullable baselineRendererDigest,
+                                                             NSArray<NSString *> * _Nullable depPaths,
+                                                             NSString * _Nullable baselineDepDigest,
+                                                             NSString * _Nullable baselineXMLDepsDigest,
+                                                             NSDictionary<NSString *, NSString *> * _Nullable avTrackPaths) {
+    if (!xmlPath.length || baselineXMLHash.length != 64 ||
+        baselineCloudDigest.length != 64 || baselineRendererDigest.length != 64 ||
+        baselineDepDigest.length != 64 || baselineXMLDepsDigest.length != 64) {
+        return NO;
+    }
+    NSData *xmlData = [NSData dataWithContentsOfFile:xmlPath options:NSDataReadingMappedIfSafe error:nil];
+    if (!xmlData || xmlData.length < 32 || xmlData.length > 16 * 1024 * 1024) return NO;
+    NSString *nowXML = AMEditorPerfSHA256HexOfData(xmlData);
+    if (!nowXML || ![nowXML isEqualToString:baselineXMLHash]) return NO;
+
+    NSString *nowRenderer = AMEditorPerfComputeRendererIdentityDigest();
+    if (!nowRenderer || ![nowRenderer isEqualToString:baselineRendererDigest]) return NO;
+
+    BOOL cloudValid = NO;
+    NSString *nowCloud = AMEditorPerfComputeCloudEffectsIdentityDigest(&cloudValid);
+    if (!cloudValid || !nowCloud || ![nowCloud isEqualToString:baselineCloudDigest]) return NO;
+
+    NSString *nowDep = AMEditorPerfComputeDepPathsDigest(depPaths ?: @[]);
+    if (!nowDep || ![nowDep isEqualToString:baselineDepDigest]) return NO;
+
+    // 二次全量解析 XML 外部依赖（覆盖退后台期间新增同名本地字体等场景）
+    NSString *nowXMLDeps = AMEditorPerfResolveAndHashXMLDependencies(
+        xmlData, xmlPath, avTrackPaths, AMEditorPerfProjectLibraryDir(), NULL, NULL, NULL);
+    if (!nowXMLDeps || ![nowXMLDeps isEqualToString:baselineXMLDepsDigest]) return NO;
+
+    return YES;
 }
 
 static NSString * _Nullable AMEditorPerfExtractXMLAttr(NSString *sceneTag, NSString *attrName) {
@@ -1059,6 +1846,11 @@ static NSString *AMEditorPerfDiskSnapshotDir(void) {
 
 static NSString *AMEditorPerfDiskSnapshotFilePath(void) {
     NSString *dir = AMEditorPerfDiskSnapshotDir();
+    return dir.length ? [dir stringByAppendingPathComponent:@"snapshot_v2.bin"] : @"";
+}
+
+static NSString *AMEditorPerfLegacyDiskSnapshotV1Path(void) {
+    NSString *dir = AMEditorPerfDiskSnapshotDir();
     return dir.length ? [dir stringByAppendingPathComponent:@"snapshot_v1.bin"] : @"";
 }
 
@@ -1086,13 +1878,17 @@ static void AMEditorPerfCollectVisibleTextsFromView(UIView * _Nullable view,
     }
 }
 
-static NSString *AMEditorPerfBuildCompStructureDigest(AVAsset * _Nullable asset,
-                                                      double fps,
-                                                      double dur,
-                                                      CGSize rsz,
-                                                      NSMutableArray<NSString *> *mediaNamesOut) {
+static NSString * _Nullable AMEditorPerfBuildCompStructureDigest(
+    AVAsset * _Nullable asset,
+    double fps,
+    double dur,
+    CGSize rsz,
+    NSMutableArray<NSString *> *mediaNamesOut,
+    NSMutableDictionary<NSString *, NSString *> * _Nullable avTrackPathsByLowerNameOut,
+    BOOL *unverifiedOut) {
+    if (unverifiedOut) *unverifiedOut = NO;
     // 确定性摘要：不依赖 Swift Dictionary 遍历顺序、动态 trackID 或临时 blank/silence 占位轨，
-    // 保证同一未修改工程在跨退出/跨进程重开后指纹 100% 稳定，同时感知任意本地媒体文件修改/替换。
+    // 且对每条真实音视频轨执行内容强哈希（不可校验 URL/不可读文件一律 fail-closed）。
     NSMutableString *sig = [NSMutableString stringWithFormat:@"rsz=%ldx%ld|fps=%ld|dur=%lld",
                             (long)llround(rsz.width),
                             (long)llround(rsz.height),
@@ -1100,7 +1896,6 @@ static NSString *AMEditorPerfBuildCompStructureDigest(AVAsset * _Nullable asset,
                             (long long)llround(dur * 10.0)];
     NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
     NSMutableSet<NSString *> *mediaDescriptors = [NSMutableSet set];
-    NSFileManager *fm = NSFileManager.defaultManager;
 
     if (asset && [asset respondsToSelector:@selector(tracks)]) {
         NSArray *tracks = ((id (*)(id, SEL))objc_msgSend)(asset, @selector(tracks));
@@ -1121,7 +1916,11 @@ static NSString *AMEditorPerfBuildCompStructureDigest(AVAsset * _Nullable asset,
                         id u = ((id (*)(id, SEL))objc_msgSend)(seg, @selector(sourceURL));
                         if ([u isKindOfClass:NSURL.class]) srcURL = (NSURL *)u;
                     }
-                    if (!srcURL || !srcURL.isFileURL || !srcURL.path.length) continue;
+                    if (!srcURL) continue;
+                    if (!srcURL.isFileURL || !srcURL.path.length) {
+                        if (unverifiedOut) *unverifiedOut = YES;
+                        return nil;
+                    }
                     NSString *baseName = srcURL.lastPathComponent ?: @"";
                     NSString *low = baseName.lowercaseString;
                     if (baseName.length < 6 ||
@@ -1130,20 +1929,19 @@ static NSString *AMEditorPerfBuildCompStructureDigest(AVAsset * _Nullable asset,
                         [low containsString:@"empty"]) {
                         continue;
                     }
-                    unsigned long long fSize = 0;
-                    long long fMtime = 0;
-                    NSDictionary *attrs = [fm attributesOfItemAtPath:srcURL.path error:nil];
-                    if (attrs) {
-                        fSize = [attrs[NSFileSize] unsignedLongLongValue];
-                        NSDate *md = attrs[NSFileModificationDate];
-                        if (md) fMtime = (long long)llround(md.timeIntervalSince1970);
+                    NSString *fileDigest = AMEditorPerfHashLocalDependencyFile(srcURL.path, YES);
+                    if (!fileDigest.length) {
+                        if (unverifiedOut) *unverifiedOut = YES;
+                        return nil;
                     }
                     if (![seenNames containsObject:baseName]) {
                         [seenNames addObject:baseName];
                         [mediaNamesOut addObject:baseName];
                     }
-                    [mediaDescriptors addObject:[NSString stringWithFormat:@"%@:%llu:%lld",
-                                                 baseName, fSize, fMtime]];
+                    if (avTrackPathsByLowerNameOut && !avTrackPathsByLowerNameOut[low]) {
+                        avTrackPathsByLowerNameOut[low] = srcURL.path;
+                    }
+                    [mediaDescriptors addObject:[NSString stringWithFormat:@"%@=%@", baseName, fileDigest]];
                 }
             }
         }
@@ -1158,8 +1956,8 @@ static NSString *AMEditorPerfBuildCompStructureDigest(AVAsset * _Nullable asset,
 }
 
 typedef struct __attribute__((packed)) {
-    char magic[8];           // "AMFC0001"
-    uint32_t version;        // 1
+    char magic[8];           // "AMFC0002"
+    uint32_t version;        // 2
     uint32_t frameCount;
     double fps;
     double duration;
@@ -1179,7 +1977,7 @@ typedef struct __attribute__((packed)) {
 } AMDiskSnapshotFrameHeader;
 
 typedef struct __attribute__((packed)) {
-    char magic[8];           // "AMFCEND1"
+    char magic[8];           // "AMFCEND2"
     uint32_t frameCount;
     uint64_t totalPayloadBytes;
     uint64_t fnvHash;
@@ -1217,6 +2015,9 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
 
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    // 清理旧版 v1 遗留文件，杜绝旧 schema 残留
+    NSString *legacyV1 = AMEditorPerfLegacyDiskSnapshotV1Path();
+    if (legacyV1.length) [fm removeItemAtPath:legacyV1 error:nil];
     NSString *tmpPath = [finalPath stringByAppendingString:@".tmp"];
     [fm removeItemAtPath:tmpPath error:nil];
 
@@ -1225,8 +2026,8 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
     if (fp) {
         AMDiskSnapshotHeader hdr;
         memset(&hdr, 0, sizeof(hdr));
-        memcpy(hdr.magic, "AMFC0001", 8);
-        hdr.version = 1;
+        memcpy(hdr.magic, "AMFC0002", 8);
+        hdr.version = 2;
         hdr.fps = snap.fps;
         hdr.duration = snap.duration;
         hdr.width = snap.renderSize.width;
@@ -1285,7 +2086,7 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
 
         if (ok && !atomic_load(&bgExpired)) {
             AMDiskSnapshotTrailer tr;
-            memcpy(tr.magic, "AMFCEND1", 8);
+            memcpy(tr.magic, "AMFCEND2", 8);
             tr.frameCount = hdr.frameCount;
             tr.totalPayloadBytes = payloadTotal;
             tr.fnvHash = hash;
@@ -1323,8 +2124,8 @@ static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotFromDiskMatchin
 
     AMDiskSnapshotHeader hdr;
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
-        memcmp(hdr.magic, "AMFC0001", 8) != 0 ||
-        hdr.version != 1 ||
+        memcmp(hdr.magic, "AMFC0002", 8) != 0 ||
+        hdr.version != 2 ||
         hdr.frameCount == 0 ||
         hdr.frameCount > kAMDiskSnapshotMaxFrames) {
         fclose(fp);
@@ -1374,7 +2175,7 @@ static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotFromDiskMatchin
     if (!corrupt) {
         AMDiskSnapshotTrailer tr;
         if (fread(&tr, sizeof(tr), 1, fp) != 1 ||
-            memcmp(tr.magic, "AMFCEND1", 8) != 0 ||
+            memcmp(tr.magic, "AMFCEND2", 8) != 0 ||
             tr.frameCount != hdr.frameCount ||
             tr.totalPayloadBytes != totalPayload ||
             tr.fnvHash != hash) {
@@ -1413,24 +2214,59 @@ static void AMEditorPerfDiscardAllPersistentSnapshotsForProject(NSString * _Null
     if (!gDiskCacheQueue) return;
     NSString *fpCopy = [fingerprint copy];
     dispatch_async(gDiskCacheQueue, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *legacyV1 = AMEditorPerfLegacyDiskSnapshotV1Path();
+        if (legacyV1.length) [fm removeItemAtPath:legacyV1 error:nil];
         NSString *finalPath = AMEditorPerfDiskSnapshotFilePath();
         if (!finalPath.length) return;
         if (!fpCopy.length) {
-            [NSFileManager.defaultManager removeItemAtPath:finalPath error:nil];
+            [fm removeItemAtPath:finalPath error:nil];
             return;
         }
         FILE *f = fopen(finalPath.fileSystemRepresentation, "rb");
         if (!f) return;
         AMDiskSnapshotHeader hdr;
         BOOL matches = (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
-                        memcmp(hdr.magic, "AMFC0001", 8) == 0 &&
+                        memcmp(hdr.magic, "AMFC0002", 8) == 0 &&
                         fpCopy.length == 64 &&
                         memcmp(hdr.fingerprint, fpCopy.UTF8String, 64) == 0);
         fclose(f);
         if (matches) {
-            [NSFileManager.defaultManager removeItemAtPath:finalPath error:nil];
+            [fm removeItemAtPath:finalPath error:nil];
         }
     });
+}
+
+static void AMEditorPerfOnCloudPluginsStateChanged(void) {
+    BOOL cloudValid = NO;
+    NSString *newCloudDigest = AMEditorPerfComputeCloudEffectsIdentityDigest(&cloudValid);
+    BOOL actuallyChanged = NO;
+    BOOL clearLiveCache = NO;
+
+    os_unfair_lock_lock(&gCacheLock);
+    if (gLastObservedCloudEffectsDigest == nil && cloudValid && newCloudDigest.length == 64) {
+        // 进程冷启动首次恢复云端目录时仅记录基线，不误删磁盘上可能与该目录匹配的合法快照（读盘仍会严格校验 amfc_v2 全量指纹）
+        gLastObservedCloudEffectsDigest = newCloudDigest;
+    } else if (!cloudValid || !newCloudDigest.length ||
+               ![gLastObservedCloudEffectsDigest isEqualToString:newCloudDigest]) {
+        actuallyChanged = YES;
+        gLastObservedCloudEffectsDigest = (cloudValid && newCloudDigest.length == 64) ? newCloudDigest : nil;
+        gParkedCacheSnapshot = nil;
+        if (gActiveProjectFingerprint != nil || gFrameCache.count > 0) {
+            gSessionEditedSinceBaseline = YES;
+            clearLiveCache = YES;
+        }
+    }
+    os_unfair_lock_unlock(&gCacheLock);
+
+    if (!actuallyChanged) return;
+    if (clearLiveCache) {
+        AMEditorPerfCancelPreRender();
+        AMEditorPerfClearCache(YES);
+    }
+    AMEditorPerfDiscardAllPersistentSnapshotsForProject(nil, nil);
+    AMEditorPerfTraceEvent(@"cache.cloud_inv",
+                           [NSString stringWithFormat:@"ok=%d clear=%d", cloudValid ? 1 : 0, clearLiveCache ? 1 : 0]);
 }
 
 static NSUInteger AMEditorPerfApplyRestoredSnapshotLocked(AMParkedFrameSnapshot *snap,
@@ -1480,15 +2316,17 @@ static NSUInteger AMEditorPerfApplyRestoredSnapshotLocked(AMParkedFrameSnapshot 
 
 static void AMEditorPerfArchiveCacheSnapshotIfSafe(BOOL forBackground) {
     AMParkedFrameSnapshot *snap = nil;
-    NSString *xmlPath = nil;
-    NSString *baselineHash = nil;
 
     os_unfair_lock_lock(&gCacheLock);
     BOOL eligible = (!gSessionEditedSinceBaseline &&
                      gFrameCache.count >= 4 &&
                      gActiveProjectFingerprint.length == 64 &&
                      gActiveProjectXMLPath.length > 0 &&
-                     gActiveProjectBaselineXMLHash.length == 64);
+                     gActiveProjectBaselineXMLHash.length == 64 &&
+                     gActiveProjectCloudDigest.length == 64 &&
+                     gActiveProjectRendererDigest.length == 64 &&
+                     gActiveProjectDepDigest.length == 64 &&
+                     gActiveProjectXMLDepsDigest.length == 64);
     if (eligible) {
         uint64_t curGen = gCacheGenerationLocked;
         NSMutableArray<AMCachedPreviewFrame *> *validFrames = [NSMutableArray arrayWithCapacity:gFrameCache.count];
@@ -1528,13 +2366,17 @@ static void AMEditorPerfArchiveCacheSnapshotIfSafe(BOOL forBackground) {
                 snap.fingerprint = gActiveProjectFingerprint;
                 snap.xmlPath = gActiveProjectXMLPath;
                 snap.xmlSHA256 = gActiveProjectBaselineXMLHash;
+                snap.cloudDigest = gActiveProjectCloudDigest;
+                snap.rendererDigest = gActiveProjectRendererDigest;
+                snap.depDigest = gActiveProjectDepDigest;
+                snap.xmlDepsDigest = gActiveProjectXMLDepsDigest;
+                snap.depPaths = gActiveProjectDepPaths ?: @[];
+                snap.avTrackPaths = gActiveProjectAVTrackPaths ?: @{};
                 snap.fps = gCachedFPS;
                 snap.duration = gCachedDurationSec;
                 snap.renderSize = gCachedRenderSize;
                 snap.totalBytes = bytes;
                 snap.frames = dict;
-                xmlPath = gActiveProjectXMLPath;
-                baselineHash = gActiveProjectBaselineXMLHash;
             }
         }
     }
@@ -1559,14 +2401,18 @@ static void AMEditorPerfArchiveCacheSnapshotIfSafe(BOOL forBackground) {
 
     if (!gDiskCacheQueue) return;
     dispatch_async(gDiskCacheQueue, ^{
-        // 写盘前二次校验磁盘 XML SHA-256 仍与会话基线 100% 一致（防离开瞬间后台刚刚写入新编辑）
-        NSString *nowHash = AMEditorPerfSHA256HexOfFilePath(xmlPath);
-        if (!nowHash || ![nowHash isEqualToString:baselineHash]) {
+        // 写盘前二次校验全部输出依赖（XML + 字体/图片/媒体文件 + 云效果实现版本 + 渲染器身份）仍与会话基线 100% 一致
+        if (!AMEditorPerfVerifyBaselineDependenciesStillMatch(
+                snap.xmlPath, snap.xmlSHA256, snap.cloudDigest, snap.rendererDigest,
+                snap.depPaths, snap.depDigest, snap.xmlDepsDigest, snap.avTrackPaths)) {
             os_unfair_lock_lock(&gCacheLock);
             if (gParkedCacheSnapshot && [gParkedCacheSnapshot.fingerprint isEqualToString:snap.fingerprint]) {
                 gParkedCacheSnapshot = nil;
             }
             os_unfair_lock_unlock(&gCacheLock);
+            AMEditorPerfTraceEvent(@"cache.disk_save",
+                                   [NSString stringWithFormat:@"ok=0 bg=%d reason=dep_drift fp=%@",
+                                    forBackground ? 1 : 0, [snap.fingerprint substringToIndex:12]]);
             return;
         }
         BOOL wrote = AMEditorPerfWriteSnapshotToDiskAtomic(snap, forBackground);
@@ -1586,7 +2432,8 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                                                              double fps,
                                                              double dur,
                                                              CGSize rsz) {
-    if (!item || !vc || sessionID == 0 || dur <= 0.05 || rsz.width <= 1.0 || rsz.height <= 1.0 || !gDiskCacheQueue) {
+    if (!item || !vc || sessionID == 0 || dur <= kAMStartupPlaceholderMaxDur ||
+        rsz.width <= 1.0 || rsz.height <= 1.0 || !gDiskCacheQueue) {
         return;
     }
     AVAsset *asset = item.asset;
@@ -1597,14 +2444,47 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             if (sessionID != atomic_load(&gProjectSessionIDFast) || !atomic_load(&gEditorActive) || atomic_load(&gExportActive)) {
                 return;
             }
+            void (^failClosed)(NSString *) = ^(NSString *reason) {
+                os_unfair_lock_lock(&gCacheLock);
+                if (gProjectSessionID == sessionID) {
+                    gActiveProjectFingerprint = nil;
+                    gActiveProjectXMLName = nil;
+                    gActiveProjectXMLPath = nil;
+                    gActiveProjectBaselineXMLHash = nil;
+                    gActiveProjectCloudDigest = nil;
+                    gActiveProjectRendererDigest = nil;
+                    gActiveProjectDepDigest = nil;
+                    gActiveProjectXMLDepsDigest = nil;
+                    gActiveProjectDepPaths = nil;
+                    gActiveProjectAVTrackPaths = nil;
+                    gParkedCacheSnapshot = nil;
+                }
+                os_unfair_lock_unlock(&gCacheLock);
+                AMEditorPerfTraceEvent(@"cache.fp_skip", reason ?: @"unknown");
+            };
+
             NSMutableArray<NSString *> *mediaNames = [NSMutableArray array];
-            NSString *compDigest = AMEditorPerfBuildCompStructureDigest(asset, fps, dur, rsz, mediaNames);
+            NSMutableDictionary<NSString *, NSString *> *avTrackPathsByLowerName = [NSMutableDictionary dictionary];
+            BOOL compUnverified = NO;
+            NSString *compDigest = AMEditorPerfBuildCompStructureDigest(
+                asset, fps, dur, rsz, mediaNames, avTrackPathsByLowerName, &compUnverified);
+            if (compUnverified || !compDigest.length) {
+                failClosed(@"reason=comp_unverified");
+                return;
+            }
+
             NSString *libDir = AMEditorPerfProjectLibraryDir();
-            if (!libDir.length) return;
+            if (!libDir.length) {
+                failClosed(@"reason=no_lib_dir");
+                return;
+            }
 
             NSFileManager *fm = NSFileManager.defaultManager;
             NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:libDir error:nil];
-            if (!entries.count) return;
+            if (!entries.count) {
+                failClosed(@"reason=empty_lib_dir");
+                return;
+            }
 
             double targetAspect = rsz.width / rsz.height;
             NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
@@ -1681,18 +2561,9 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             }
 
             if (matched.count != 1) {
-                // 严格唯一原则：未找到或存在歧义一律拒绝复用，并释放他工程 RAM 停靠快照防内存浪费
-                os_unfair_lock_lock(&gCacheLock);
-                if (gProjectSessionID == sessionID) {
-                    gActiveProjectFingerprint = nil;
-                    gActiveProjectXMLPath = nil;
-                    gActiveProjectBaselineXMLHash = nil;
-                    gParkedCacheSnapshot = nil;
-                }
-                os_unfair_lock_unlock(&gCacheLock);
-                AMEditorPerfTraceEvent(@"cache.fp_skip",
-                                       [NSString stringWithFormat:@"cands=%lu media=%lu",
-                                        (unsigned long)matched.count, (unsigned long)mediaNames.count]);
+                failClosed([NSString stringWithFormat:@"reason=%@ cands=%lu media=%lu",
+                            matched.count == 0 ? @"no_match" : @"ambiguous",
+                            (unsigned long)matched.count, (unsigned long)mediaNames.count]);
                 return;
             }
 
@@ -1701,25 +2572,73 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             NSString *xmlPath = winner[@"path"];
             NSData *xmlData = winner[@"data"];
             NSString *xmlHash = AMEditorPerfSHA256HexOfData(xmlData);
-            if (xmlHash.length != 64) return;
+            if (xmlHash.length != 64) {
+                failClosed(@"reason=xml_hash_failed");
+                return;
+            }
+
+            // 1) 解析并内容校验 XML 中引用的全部外部资源（字体、图片、视频、音频等）；任一不可解析或不可读依赖严格 fail-closed！
+            NSArray<NSString *> *resolvedDepPaths = nil;
+            NSUInteger effectCount = 0;
+            NSString *depFailReason = nil;
+            NSString *xmlDepsDigest = AMEditorPerfResolveAndHashXMLDependencies(
+                xmlData, xmlPath, avTrackPathsByLowerName, libDir,
+                &resolvedDepPaths, &effectCount, &depFailReason);
+            if (xmlDepsDigest.length != 64) {
+                failClosed([NSString stringWithFormat:@"reason=%@", depFailReason ?: @"unresolved_dep"]);
+                return;
+            }
+            NSString *depPathsDigest = AMEditorPerfComputeDepPathsDigest(resolvedDepPaths ?: @[]);
+            if (depPathsDigest.length != 64) {
+                failClosed(@"reason=dep_rehash_failed");
+                return;
+            }
+
+            // 2) 采集实时云效果/插件实现版本摘要与渲染器/App/Dylib 代码身份摘要
+            BOOL cloudValid = NO;
+            NSString *cloudDigest = AMEditorPerfComputeCloudEffectsIdentityDigest(&cloudValid);
+            if (!cloudValid || cloudDigest.length != 64) {
+                failClosed(@"reason=cloud_unverified");
+                return;
+            }
+            NSString *rendererDigest = AMEditorPerfComputeRendererIdentityDigest();
+            if (rendererDigest.length != 64) {
+                failClosed(@"reason=renderer_unverified");
+                return;
+            }
+
             NSString *fp = AMEditorPerfSHA256HexOfString(
-                [NSString stringWithFormat:@"amfc_v1|%@|%@|%@", xmlName, xmlHash, compDigest ?: @""]);
-            if (fp.length != 64) return;
+                [NSString stringWithFormat:@"amfc_v2|%@|%@|%@|%@|%@|%@",
+                 xmlName, xmlHash, compDigest, xmlDepsDigest, cloudDigest, rendererDigest]);
+            if (fp.length != 64) {
+                failClosed(@"reason=fp_hash_failed");
+                return;
+            }
 
             NSUInteger restoredFromRam = 0;
             BOOL needDiskTry = NO;
             os_unfair_lock_lock(&gCacheLock);
+            if (gLastObservedCloudEffectsDigest == nil) {
+                gLastObservedCloudEffectsDigest = cloudDigest;
+            }
             if (gProjectSessionID == sessionID) {
                 gActiveProjectFingerprint = fp;
+                gActiveProjectXMLName = xmlName;
                 gActiveProjectXMLPath = xmlPath;
                 gActiveProjectBaselineXMLHash = xmlHash;
+                gActiveProjectCloudDigest = cloudDigest;
+                gActiveProjectRendererDigest = rendererDigest;
+                gActiveProjectDepDigest = depPathsDigest;
+                gActiveProjectXMLDepsDigest = xmlDepsDigest;
+                gActiveProjectDepPaths = resolvedDepPaths ?: @[];
+                gActiveProjectAVTrackPaths = [avTrackPathsByLowerName copy] ?: @{};
                 if (gParkedCacheSnapshot) {
                     if ([gParkedCacheSnapshot.fingerprint isEqualToString:fp]) {
                         AMParkedFrameSnapshot *parked = gParkedCacheSnapshot;
                         gParkedCacheSnapshot = nil; // 转移所有权，不双倍占内存
                         restoredFromRam = AMEditorPerfApplyRestoredSnapshotLocked(parked, sessionID, baseGen, fps, dur);
                     } else {
-                        // 切入不同工程：立刻释放旧工程 RAM 停靠快照！
+                        // 切入不同工程或输出依赖已变：立刻释放旧工程 RAM 停靠快照！
                         gParkedCacheSnapshot = nil;
                         needDiskTry = !gSessionEditedSinceBaseline && !gSessionSnapshotRestored;
                     }
@@ -1728,6 +2647,13 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                 }
             }
             os_unfair_lock_unlock(&gCacheLock);
+
+            AMEditorPerfTraceEvent(@"cache.fp_ok",
+                                   [NSString stringWithFormat:@"xml=%@ deps=%lu fx=%lu fp=%@",
+                                    xmlName.length > 8 ? [xmlName substringToIndex:8] : xmlName,
+                                    (unsigned long)resolvedDepPaths.count,
+                                    (unsigned long)effectCount,
+                                    [fp substringToIndex:12]]);
 
             if (restoredFromRam > 0) {
                 atomic_fetch_add(&gStatRestoredFrames, (uint64_t)restoredFromRam);
@@ -2018,7 +2944,18 @@ static void AMEditorPerfUpdateCacheBarOnMain(void) {
         id liveInstr = gOrigInstruction;
         os_unfair_lock_unlock(&gLiveStateLock);
         UIView *anchorView = (timeScale && timeScale.window) ? timeScale : timeline;
-        if (!anchorView || !anchorView.window) return;
+        if (!anchorView || !anchorView.window) {
+            os_unfair_lock_lock(&gCacheLock);
+            BOOL shouldLogMiss = (!gSessionCacheBarMissLogged && gFrameCache.count >= 4);
+            if (shouldLogMiss) gSessionCacheBarMissLogged = YES;
+            os_unfair_lock_unlock(&gCacheLock);
+            if (shouldLogMiss) {
+                AMEditorPerfTraceEvent(@"cacheBar.miss",
+                                       [NSString stringWithFormat:@"ts=%d tl=%d",
+                                        timeScale != nil ? 1 : 0, timeline != nil ? 1 : 0]);
+            }
+            return;
+        }
 
         os_unfair_lock_lock(&gCacheLock);
         double dur = gCachedDurationSec;
@@ -2086,6 +3023,24 @@ static void AMEditorPerfUpdateCacheBarOnMain(void) {
             [host bringSubviewToFront:bar];
         }
         [bar setNeedsDisplay];
+        if (totalCount > 0 && !bar.hidden) {
+            os_unfair_lock_lock(&gCacheLock);
+            BOOL shouldLogAttach = !gSessionCacheBarAttachLogged;
+            if (shouldLogAttach) gSessionCacheBarAttachLogged = YES;
+            os_unfair_lock_unlock(&gCacheLock);
+            if (shouldLogAttach) {
+                CGRect bf = bar.frame;
+                CGRect af = anchorView.frame;
+                AMEditorPerfTraceEvent(@"cacheBar.attach",
+                                       [NSString stringWithFormat:@"anchor=%@ host=%@ af=%.0f,%.0f,%.0f,%.0f bf=%.0f,%.0f,%.0f,%.1f clip=%d hq=%lu drf=%lu",
+                                        NSStringFromClass(anchorView.class) ?: @"?",
+                                        NSStringFromClass(host.class) ?: @"?",
+                                        (double)af.origin.x, (double)af.origin.y, (double)af.size.width, (double)af.size.height,
+                                        (double)bf.origin.x, (double)bf.origin.y, (double)bf.size.width, (double)bf.size.height,
+                                        host.clipsToBounds ? 1 : 0,
+                                        (unsigned long)hqKeys.count, (unsigned long)draftKeys.count]);
+            }
+        }
     });
 }
 
@@ -3356,12 +4311,22 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         gCachedDurationSec = 0.0;
         gCachedRenderSize = CGSizeZero;
         gActiveProjectFingerprint = nil;
+        gActiveProjectXMLName = nil;
         gActiveProjectXMLPath = nil;
         gActiveProjectBaselineXMLHash = nil;
+        gActiveProjectCloudDigest = nil;
+        gActiveProjectRendererDigest = nil;
+        gActiveProjectDepDigest = nil;
+        gActiveProjectXMLDepsDigest = nil;
+        gActiveProjectDepPaths = nil;
+        gActiveProjectAVTrackPaths = nil;
         gSessionBaseGeneration = ng;
         gSessionEditedSinceBaseline = NO;
         gSessionSnapshotRestored = NO;
         gSessionFingerprintResolveScheduled = NO;
+        gSessionCacheBarAttachLogged = NO;
+        gSessionCacheBarMissLogged = NO;
+        atomic_store(&gSessionCacheBarDrawLogged, false);
         [gFrameCache removeAllObjects];
         gCacheBytesUsed = 0;
         os_unfair_lock_unlock(&gCacheLock);
@@ -3516,11 +4481,21 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         atomic_store(&gEditingParameter, false);
         os_unfair_lock_lock(&gCacheLock);
         gActiveProjectFingerprint = nil;
+        gActiveProjectXMLName = nil;
         gActiveProjectXMLPath = nil;
         gActiveProjectBaselineXMLHash = nil;
+        gActiveProjectCloudDigest = nil;
+        gActiveProjectRendererDigest = nil;
+        gActiveProjectDepDigest = nil;
+        gActiveProjectXMLDepsDigest = nil;
+        gActiveProjectDepPaths = nil;
+        gActiveProjectAVTrackPaths = nil;
         gSessionEditedSinceBaseline = NO;
         gSessionSnapshotRestored = NO;
         gSessionFingerprintResolveScheduled = NO;
+        gSessionCacheBarAttachLogged = NO;
+        gSessionCacheBarMissLogged = NO;
+        atomic_store(&gSessionCacheBarDrawLogged, false);
         os_unfair_lock_unlock(&gCacheLock);
         AMEditorPerfClearCache(YES);
         AMEditorPerfFreeScratchBuffers();
@@ -3694,37 +4669,51 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             os_unfair_lock_unlock(&gCacheLock);
             return;
         }
+        BOOL recentExplicitEdit = (CACurrentMediaTime() - gLastExplicitEditAt) < 0.75;
+        // v17: Build 865 进工程首帧会先绑定 0.17s (5 帧) 空占位项，100~300ms 后才换入真实工程时长/画幅。
+        // 将占位项 -> 真实工程的首次装填识别为 initialPlaceholderHydration，绝不误判为 durChanged/aspectChanged 编辑，
+        // 也不在 <= 0.25s 占位项上提前锁死指纹解析！
+        BOOL initialPlaceholderHydration = (gCachedDurationSec > 0.0 &&
+                                            gCachedDurationSec <= kAMStartupPlaceholderMaxDur &&
+                                            dur > 0.35 &&
+                                            gActiveProjectFingerprint == nil &&
+                                            !gSessionEditedSinceBaseline &&
+                                            !recentExplicitEdit);
         BOOL aspectChanged = NO;
-        if (gCachedRenderSize.width > 1 && gCachedRenderSize.height > 1 &&
+        if (!initialPlaceholderHydration &&
+            gCachedDurationSec > kAMStartupPlaceholderMaxDur &&
+            gCachedRenderSize.width > 1 && gCachedRenderSize.height > 1 &&
             rsz.width > 1 && rsz.height > 1) {
             double oldAspect = gCachedRenderSize.width / gCachedRenderSize.height;
             double newAspect = rsz.width / rsz.height;
             aspectChanged = (fabs(oldAspect - newAspect) > 0.05);
         }
-        BOOL durChanged = (gCachedDurationSec > 0.1 && dur > 0.1 &&
+        BOOL durChanged = (!initialPlaceholderHydration &&
+                           gCachedDurationSec > kAMStartupPlaceholderMaxDur &&
+                           dur > 0.1 &&
                            fabs(gCachedDurationSec - dur) > 0.35);
         gCachedFPS = fps;
         if (dur > 0.05) gCachedDurationSec = dur;
         if (rsz.width > 1 && rsz.height > 1) gCachedRenderSize = rsz;
-        BOOL recentExplicitEdit = (CACurrentMediaTime() - gLastExplicitEditAt) < 0.75;
         if (recentExplicitEdit || aspectChanged || durChanged) {
             gSessionEditedSinceBaseline = YES;
         }
-        BOOL shouldClear = (sessionJustBound || aspectChanged || durChanged || recentExplicitEdit);
+        BOOL shouldClear = (sessionJustBound || initialPlaceholderHydration || aspectChanged || durChanged || recentExplicitEdit);
         uint64_t clearedCount = 0;
         if (shouldClear) {
             uint64_t ng = ++gCacheGenerationLocked;
             uint64_t nt = ++gPreRenderCancelTokenLocked;
             atomic_store(&gCacheGenerationFast, ng);
             atomic_store(&gPreRenderCancelTokenFast, nt);
-            if (sessionJustBound && !recentExplicitEdit && !aspectChanged && !durChanged) {
+            if ((sessionJustBound || initialPlaceholderHydration) && !recentExplicitEdit && !aspectChanged && !durChanged) {
                 gSessionBaseGeneration = ng;
             }
             clearedCount = gFrameCache.count;
             [gFrameCache removeAllObjects];
             gCacheBytesUsed = 0;
         }
-        BOOL needFingerprintResolve = (dur > 0.05 && rsz.width > 1.0 && rsz.height > 1.0 &&
+        BOOL needFingerprintResolve = (dur > kAMStartupPlaceholderMaxDur &&
+                                       rsz.width > 1.0 && rsz.height > 1.0 &&
                                        gActiveProjectFingerprint == nil &&
                                        !gSessionFingerprintResolveScheduled &&
                                        !gSessionEditedSinceBaseline);
@@ -4160,20 +5149,27 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
                 gBgRebuildWindowAnchorSec = -1.0;
                 AMEditorPerfCancelPendingBgRebuildResumeLocked();
             }
-            // 计算重工程起播自适应档位：高分辨率重工程直接以流畅倍率起跑，避免冷播 70ms 拖垮实时时钟
-            AVVideoComposition *origComp = gOrigVideoComp;
-            if (origComp) {
-                CGSize rsz = origComp.renderSize;
-                CGFloat maxEdge = MAX(rsz.width, rsz.height);
-                uint64_t mCnt = atomic_load(&gStatMetalRenderCount);
-                double avgMS = mCnt ? ((double)atomic_load(&gStatMetalRenderTotalUS) / (double)mCnt / 1000.0) : 0.0;
-                double recMS = AMEditorPerfRecentRenderAverageMSLocked();
-                double refMS = (gRecentRenderRingCount >= 4 && recMS > 1.0) ? recMS : avgMS;
-                NSProcessInfoThermalState th = NSProcessInfo.processInfo.thermalState;
-                if (maxEdge >= 900.0 && (refMS >= 26.0 || th >= NSProcessInfoThermalStateSerious)) {
-                    shouldAdaptPlayScale = YES;
-                    desiredPlayScale = (refMS >= 46.0 || th >= NSProcessInfoThermalStateSerious)
-                        ? kAMPlayScaleLow : kAMPlayScaleMid;
+            // 计算重工程起播自适应档位：高分辨率重工程直接以流畅倍率起跑，避免冷播 70ms 拖垮实时时钟；
+            // v17: 若为内部重建续播（isInternalResume）且当前已处于自适应流畅倍率，保留现行播放倍率不被轻帧段覆写回 1.00！
+            if (isInternalResume && gDraftModeActive &&
+                gActiveScaledFactor >= 0.45f && gActiveScaledFactor < 0.96f) {
+                shouldAdaptPlayScale = YES;
+                desiredPlayScale = gActiveScaledFactor;
+            } else {
+                AVVideoComposition *origComp = gOrigVideoComp;
+                if (origComp) {
+                    CGSize rsz = origComp.renderSize;
+                    CGFloat maxEdge = MAX(rsz.width, rsz.height);
+                    uint64_t mCnt = atomic_load(&gStatMetalRenderCount);
+                    double avgMS = mCnt ? ((double)atomic_load(&gStatMetalRenderTotalUS) / (double)mCnt / 1000.0) : 0.0;
+                    double recMS = AMEditorPerfRecentRenderAverageMSLocked();
+                    double refMS = (gRecentRenderRingCount >= 4 && recMS > 1.0) ? recMS : avgMS;
+                    NSProcessInfoThermalState th = NSProcessInfo.processInfo.thermalState;
+                    if (maxEdge >= 900.0 && (refMS >= 26.0 || th >= NSProcessInfoThermalStateSerious)) {
+                        shouldAdaptPlayScale = YES;
+                        desiredPlayScale = (refMS >= 46.0 || th >= NSProcessInfoThermalStateSerious)
+                            ? kAMPlayScaleLow : kAMPlayScaleMid;
+                    }
                 }
             }
         } else {
@@ -5610,6 +6606,7 @@ static void hooked_AVRequest_finishError(id self, SEL _cmd, NSError *error) {
 // MARK: - [GEMINI-AUDIT-04] 前后台生命周期处理
 
 static void AMEditorPerfHandleDidEnterBackground(void) {
+    AMEditorPerfTraceEvent(@"app.bg", nil);
     atomic_store(&gAppInForeground, false);
     atomic_fetch_add(&gAppForegroundEpoch, 1);
 
@@ -5648,10 +6645,16 @@ static void AMEditorPerfHandleDidEnterBackground(void) {
 static void AMEditorPerfHandleDidBecomeActive(void) {
     atomic_store(&gAppInForeground, true);
     if (atomic_load(&gEditorActive) && !atomic_load(&gExportActive)) {
-        // v16: 若退后台前已将当前未编辑工程的预渲染帧落盘且回到前台时缓存为空，复核 XML SHA-256 后从磁盘秒恢复！
+        // v17: 若退后台前已将当前未编辑工程的预渲染帧落盘且回到前台时缓存为空，复核全部输出依赖后从磁盘秒恢复！
         NSString *fp = nil;
         NSString *xmlPath = nil;
         NSString *baselineHash = nil;
+        NSString *baselineCloud = nil;
+        NSString *baselineRenderer = nil;
+        NSString *baselineDep = nil;
+        NSString *baselineXMLDeps = nil;
+        NSArray<NSString *> *depPaths = nil;
+        NSDictionary<NSString *, NSString *> *avTrackPaths = nil;
         uint64_t sid = 0;
         uint64_t curGen = 0;
         double fps = 30.0;
@@ -5661,10 +6664,20 @@ static void AMEditorPerfHandleDidBecomeActive(void) {
             gFrameCache.count == 0 &&
             gActiveProjectFingerprint.length == 64 &&
             gActiveProjectXMLPath.length > 0 &&
-            gActiveProjectBaselineXMLHash.length == 64) {
+            gActiveProjectBaselineXMLHash.length == 64 &&
+            gActiveProjectCloudDigest.length == 64 &&
+            gActiveProjectRendererDigest.length == 64 &&
+            gActiveProjectDepDigest.length == 64 &&
+            gActiveProjectXMLDepsDigest.length == 64) {
             fp = gActiveProjectFingerprint;
             xmlPath = gActiveProjectXMLPath;
             baselineHash = gActiveProjectBaselineXMLHash;
+            baselineCloud = gActiveProjectCloudDigest;
+            baselineRenderer = gActiveProjectRendererDigest;
+            baselineDep = gActiveProjectDepDigest;
+            baselineXMLDeps = gActiveProjectXMLDepsDigest;
+            depPaths = gActiveProjectDepPaths ?: @[];
+            avTrackPaths = gActiveProjectAVTrackPaths ?: @{};
             sid = gProjectSessionID;
             curGen = gCacheGenerationLocked;
             fps = gCachedFPS;
@@ -5678,8 +6691,11 @@ static void AMEditorPerfHandleDidBecomeActive(void) {
                     atomic_load(&gExportActive) || !atomic_load(&gAppInForeground)) {
                     return;
                 }
-                NSString *nowHash = AMEditorPerfSHA256HexOfFilePath(xmlPath);
-                if (!nowHash || ![nowHash isEqualToString:baselineHash]) return;
+                if (!AMEditorPerfVerifyBaselineDependenciesStillMatch(
+                        xmlPath, baselineHash, baselineCloud, baselineRenderer,
+                        depPaths, baselineDep, baselineXMLDeps, avTrackPaths)) {
+                    return;
+                }
                 AMParkedFrameSnapshot *diskSnap = AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(fp);
                 if (!diskSnap) return;
                 NSUInteger restored = 0;
@@ -5697,6 +6713,37 @@ static void AMEditorPerfHandleDidBecomeActive(void) {
             });
         }
         AMEditorPerfSchedulePreRenderAfterIdle(0.45);
+    }
+}
+
+static void AMEditorPerfHandleMemoryWarning(void) {
+    // v17: 活跃播放期收到内存告警绝不冲刷 vm.defer_duration（避免触发额外整项重建与 50MB+ 峰值抖动），
+    // 仅在非播放态冲刷；缓存裁剪、预渲染取消、停靠快照释放照常生效。
+    os_unfair_lock_lock(&gLiveStateLock);
+    BOOL playingNow = gUserWantsPlaying || (gLivePlayer && gLivePlayer.rate >= 0.01f);
+    os_unfair_lock_unlock(&gLiveStateLock);
+    if (!playingNow) {
+        AMEditorPerfFlushDeferredDurationLoads(@"mem_warn");
+    }
+    AMEditorPerfCancelPreRender();
+    AMEditorPerfFreeScratchBuffers();
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    AMEditorPerfTraceEvent(@"memory.warning",
+                           [NSString stringWithFormat:@"play=%d", playingNow ? 1 : 0]);
+    if (AMEditorPerfMemoryFootprintBytes() > 780ULL * 1024ULL * 1024ULL) {
+        AMEditorPerfClearCache(YES);
+    } else {
+        os_unfair_lock_lock(&gCacheLock);
+        uint64_t before = gFrameCache.count;
+        AMEditorPerfEvictLockedToBudget(kAMCacheMaxBytesMemWarn);
+        uint64_t after = gFrameCache.count;
+        os_unfair_lock_unlock(&gCacheLock);
+        if (before > after) {
+            atomic_fetch_add(&gStatInvalidatedFrames, before - after);
+            AMEditorPerfUpdateCacheBarOnMain();
+        }
     }
 }
 
@@ -5908,26 +6955,13 @@ void AMEditorPerformanceInstall(void) {
                         object:nil
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *note) {
-            AMEditorPerfFlushDeferredDurationLoads(@"mem_warn");
-            AMEditorPerfCancelPreRender();
-            AMEditorPerfFreeScratchBuffers();
-            os_unfair_lock_lock(&gCacheLock);
-            gParkedCacheSnapshot = nil;
-            os_unfair_lock_unlock(&gCacheLock);
-            AMEditorPerfTraceEvent(@"memory.warning", nil);
-            if (AMEditorPerfMemoryFootprintBytes() > 780ULL * 1024ULL * 1024ULL) {
-                AMEditorPerfClearCache(YES);
-            } else {
-                os_unfair_lock_lock(&gCacheLock);
-                uint64_t before = gFrameCache.count;
-                AMEditorPerfEvictLockedToBudget(kAMCacheMaxBytesMemWarn);
-                uint64_t after = gFrameCache.count;
-                os_unfair_lock_unlock(&gCacheLock);
-                if (before > after) {
-                    atomic_fetch_add(&gStatInvalidatedFrames, before - after);
-                    AMEditorPerfUpdateCacheBarOnMain();
-                }
-            }
+            AMEditorPerfHandleMemoryWarning();
+        }];
+        [nc addObserverForName:@"AMCloudPluginsActiveStateDidChangeNotification"
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            AMEditorPerfOnCloudPluginsStateChanged();
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
@@ -5942,6 +6976,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v16 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v17 installed (Build 865)");
     });
 }

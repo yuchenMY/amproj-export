@@ -1779,17 +1779,27 @@ static void AMCloudPluginsSetActiveState(NSDictionary<NSString *, id> *state,
     if (state) {
         AMCloudPluginsRestoreServingCacheIfNeeded();
     }
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:@"AMCloudPluginsActiveStateDidChangeNotification"
+                      object:nil];
 }
 
 void AMCloudPluginsSetAuthorizationGeneration(uint64_t generation) {
+    BOOL changed = NO;
     @synchronized (NSBundle.class) {
         if (AMCloudAuthorizationGeneration != generation) {
             AMCloudPluginsClearRuntimeCaches();
+            changed = YES;
         }
         AMCloudAuthorizationGeneration = generation;
     }
     if (generation == 0) {
         AMCloudPluginsWipeServingCache();
+        if (changed) {
+            [NSNotificationCenter.defaultCenter
+                postNotificationName:@"AMCloudPluginsActiveStateDidChangeNotification"
+                              object:nil];
+        }
     }
 }
 
