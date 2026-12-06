@@ -201,7 +201,7 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfReadSnapshotFromDiskMatchingFingerprint",
             "AMFC0002",
             "AMFCEND2",
-            "AMEditorPerformance v17 installed (Build 865)",
+            "AMEditorPerformance v18 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
         # Ensure AVURLAsset safe-hook never touches AVAsset base class
@@ -232,6 +232,33 @@ class EditorPerformanceContractTests(unittest.TestCase):
         ):
             self.assertIn(token, PERF_SRC)
         self.assertIn("AMCloudPluginsActiveStateDidChangeNotification", PLUGINS_SRC)
+
+    def test_v18_metal_sync_viewport_fp_and_frame_correctness_guards(self):
+        for token in (
+            "AMEditorPerfProbeCompositorMetalQueue",
+            "gCompositorMetalQueue",
+            "gMetalReadbackPool",
+            "gStatMetalSyncBlits",
+            "gStatMetalSyncDrops",
+            "addCompletedHandler:",
+            "MTLCommandBufferStatusCompleted",
+            "copyFromTexture:",
+            "AMEditorPerfIsStartupPlaceholderSession",
+            "AMEditorPerfReloadFrameAuditConfig",
+            "AMEditorPerfDumpBGRAForAuditIfNeeded",
+            "AMProjExport.frameaudit",
+            "fromRestoredSnapshot",
+            "generator.maximumSize = CGSizeZero;",
+            "hasReusedScaledInstr",
+            "shouldRescheduleAfterLiveYield",
+            "metal.queue_ok",
+            "metal.queue_fail",
+            "mSync=",
+        ):
+            self.assertIn(token, PERF_SRC)
+        self.assertIn("-framework Metal", MAKEFILE)
+        self.assertIn("-framework IOSurface", MAKEFILE)
+        self.assertIn("-framework ImageIO", MAKEFILE)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)

@@ -753,6 +753,7 @@ static _Atomic int gAuditAVAssetLoadCalls = 0;
 static _Atomic int gAuditPreRenderGenInitCount = 0;
 static _Atomic int gAuditPreRenderCopyCallCount = 0;
 static _Atomic BOOL gAuditPreRenderReturnValidCGImage = false;
+static CGSize gAuditLastPreRenderMaxSize = {999, 999};
 static void (^gAuditPreRenderCopyObserver)(int copyIdx) = nil;
 
 @implementation AVAssetImageGenerator
@@ -763,6 +764,7 @@ static void (^gAuditPreRenderCopyObserver)(int copyIdx) = nil;
 }
 - (CGImageRef)copyCGImageAtTime:(CMTime)t actualTime:(CMTime *)at error:(NSError **)e {
     (void)t; (void)at; (void)e;
+    gAuditLastPreRenderMaxSize = self.maximumSize;
     int idx = atomic_fetch_add(&gAuditPreRenderCopyCallCount, 1) + 1;
     void (^obs)(int) = gAuditPreRenderCopyObserver;
     if (obs) obs(idx);
@@ -5064,10 +5066,600 @@ static void test_v17_mem_warn_preserves_deferred_duration_during_playback_and_in
     printf("PASS [V17-MEMWARN-AND-INTERNAL-SCALE]: Active playback memory.warning preserves deferred duration loads & internal bg-resume keeps adaptive scale\n");
 }
 
+// --- v18 Mock Metal protocol classes for deterministic GPU-sync & fail-closed verification ---
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wprotocol"
+
+@interface AuditMockMTLBuffer : NSObject <MTLBuffer>
+@property (nonatomic, strong) NSMutableData *storage;
+@property (nonatomic, weak) id<MTLDevice> mockDevice;
+@end
+@implementation AuditMockMTLBuffer
+@synthesize label = _label;
+- (instancetype)initWithDevice:(id<MTLDevice>)dev length:(NSUInteger)len {
+    if ((self = [super init])) {
+        _mockDevice = dev;
+        _storage = [NSMutableData dataWithLength:len];
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _mockDevice; }
+- (NSUInteger)length { return _storage.length; }
+- (void *)contents { return _storage.mutableBytes; }
+@end
+
+@interface AuditMockMTLTexture : NSObject <MTLTexture>
+@property (nonatomic, assign) NSUInteger mockWidth;
+@property (nonatomic, assign) NSUInteger mockHeight;
+@property (nonatomic, weak) id<MTLDevice> mockDevice;
+@end
+@implementation AuditMockMTLTexture
+@synthesize label = _label;
+- (id<MTLDevice>)device { return _mockDevice; }
+- (NSUInteger)width { return _mockWidth; }
+- (NSUInteger)height { return _mockHeight; }
+@end
+
+@class AuditMockMTLCommandBuffer;
+@interface AuditMockMTLBlitEncoder : NSObject <MTLBlitCommandEncoder>
+@property (nonatomic, weak) AuditMockMTLCommandBuffer *ownerCmd;
+@property (nonatomic, strong, nullable) AuditMockMTLBuffer *capturedDestBuf;
+@property (nonatomic, assign) NSUInteger capturedWidth;
+@property (nonatomic, assign) NSUInteger capturedHeight;
+@property (nonatomic, assign) NSUInteger capturedBytesPerRow;
+@property (nonatomic, assign) BOOL didEndEncoding;
+@end
+@implementation AuditMockMTLBlitEncoder
+@synthesize label = _label;
+- (id<MTLDevice>)device { return nil; }
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    (void)sourceTexture;(void)sourceSlice;(void)sourceLevel;(void)sourceOrigin;(void)destinationOffset;(void)destinationBytesPerImage;
+    _capturedDestBuf = (AuditMockMTLBuffer *)destinationBuffer;
+    _capturedWidth = sourceSize.width;
+    _capturedHeight = sourceSize.height;
+    _capturedBytesPerRow = destinationBytesPerRow;
+}
+- (void)endEncoding { _didEndEncoding = YES; }
+@end
+
+@interface AuditMockMTLCommandBuffer : NSObject <MTLCommandBuffer>
+@property (nonatomic, weak) id<MTLCommandQueue> mockQueue;
+@property (nonatomic, assign) MTLCommandBufferStatus mockStatus;
+@property (nonatomic, assign) BOOL committed;
+@property (nonatomic, strong, nullable) AuditMockMTLBlitEncoder *lastBlit;
+@property (nonatomic, strong) NSMutableArray<MTLCommandBufferHandler> *completedHandlers;
+- (void)simulateGPUFinishWithStatus:(MTLCommandBufferStatus)status fillBGRA:(uint32_t)bgra;
+@end
+@implementation AuditMockMTLCommandBuffer
+@synthesize label = _label;
+- (instancetype)init {
+    if ((self = [super init])) {
+        _mockStatus = MTLCommandBufferStatusNotEnqueued;
+        _completedHandlers = [NSMutableArray array];
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _mockQueue.device; }
+- (id<MTLCommandQueue>)commandQueue { return _mockQueue; }
+- (MTLCommandBufferStatus)status { return _mockStatus; }
+- (void)commit { _committed = YES; _mockStatus = MTLCommandBufferStatusCommitted; }
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    if (block) [_completedHandlers addObject:[block copy]];
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    AuditMockMTLBlitEncoder *enc = [[AuditMockMTLBlitEncoder alloc] init];
+    enc.ownerCmd = self;
+    _lastBlit = enc;
+    return enc;
+}
+- (void)simulateGPUFinishWithStatus:(MTLCommandBufferStatus)status fillBGRA:(uint32_t)bgra {
+    if (status == MTLCommandBufferStatusCompleted && _lastBlit && _lastBlit.capturedDestBuf) {
+        uint8_t *base = (uint8_t *)_lastBlit.capturedDestBuf.contents;
+        for (NSUInteger y = 0; y < _lastBlit.capturedHeight; y++) {
+            uint32_t *row = (uint32_t *)(base + y * _lastBlit.capturedBytesPerRow);
+            for (NSUInteger x = 0; x < _lastBlit.capturedWidth; x++) {
+                row[x] = bgra;
+            }
+        }
+    }
+    _mockStatus = status;
+    NSArray<MTLCommandBufferHandler> *handlers = [_completedHandlers copy];
+    [_completedHandlers removeAllObjects];
+    for (MTLCommandBufferHandler h in handlers) {
+        h(self);
+    }
+}
+@end
+
+@interface AuditMockMTLDevice : NSObject
+@property (nonatomic, copy) NSString *name;
+@end
+@implementation AuditMockMTLDevice
+- (instancetype)init {
+    if ((self = [super init])) { _name = @"AuditMockAppleGPU"; }
+    return self;
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+    (void)plane;
+    if (!desc || !surface) return nil;
+    AuditMockMTLTexture *tex = [[AuditMockMTLTexture alloc] init];
+    tex.mockWidth = desc.width;
+    tex.mockHeight = desc.height;
+    tex.mockDevice = (id<MTLDevice>)self;
+    return tex;
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    (void)options;
+    return [[AuditMockMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length];
+}
+@end
+
+@interface AuditMockMTLCommandQueue : NSObject <MTLCommandQueue>
+@property (nonatomic, strong) AuditMockMTLDevice *mockDev;
+@property (nonatomic, strong, nullable) AuditMockMTLCommandBuffer *lastCmdBuf;
+@end
+@implementation AuditMockMTLCommandQueue
+@synthesize label = _label;
+- (instancetype)init {
+    if ((self = [super init])) {
+        _mockDev = [[AuditMockMTLDevice alloc] init];
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return (id<MTLDevice>)_mockDev; }
+- (id<MTLCommandBuffer>)commandBuffer {
+    AuditMockMTLCommandBuffer *cb = [[AuditMockMTLCommandBuffer alloc] init];
+    cb.mockQueue = self;
+    _lastCmdBuf = cb;
+    return cb;
+}
+@end
+
+#pragma clang diagnostic pop
+
+@interface _TtC12AlightMotion17AMCompositorMetal : NSObject {
+@public
+    id<MTLDevice> device;
+    id<MTLCommandQueue> commandQueue;
+}
+@end
+@implementation _TtC12AlightMotion17AMCompositorMetal @end
+
+@interface AuditMetalHostAMCompositor : NSObject {
+@public
+    id compImpl;
+}
+@end
+@implementation AuditMetalHostAMCompositor @end
+
+static CVPixelBufferRef makeIOSurfaceBackedBGRAPixelBuffer(size_t w, size_t h, uint32_t fillBGRA) {
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} };
+    CVReturn r = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+                                     (__bridge CFDictionaryRef)attrs, &pb);
+    assert(r == kCVReturnSuccess && pb != NULL);
+    assert(CVPixelBufferGetIOSurface(pb) != NULL);
+    if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+        uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+        size_t stride = CVPixelBufferGetBytesPerRow(pb);
+        for (size_t y = 0; y < h; y++) {
+            uint32_t *row = (uint32_t *)(base + y * stride);
+            for (size_t x = 0; x < w; x++) row[x] = fillBGRA;
+        }
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+    }
+    return pb;
+}
+
+static void test_v18_metal_gpu_sync_probe_fail_closed_and_decode_aspect_guard(void) {
+    AMEditorPerfClearAuditMetalQueueOverride();
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = ++gProjectSessionID;
+    atomic_store(&gProjectSessionIDFast, sid);
+    uint64_t gen = ++gCacheGenerationLocked;
+    atomic_store(&gCacheGenerationFast, gen);
+    uint64_t tok = ++gPreRenderCancelTokenLocked;
+    atomic_store(&gPreRenderCancelTokenFast, tok);
+    gCachedDurationSec = 10.0;
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg = atomic_load(&gAppForegroundEpoch);
+
+    // 1) AlightMotion AMCompositor without compImpl MUST stay in Metal fail-closed mode & refuse CPU readback!
+    _TtC12AlightMotion12AMCompositor *brokenComp = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AMEditorPerfProbeCompositorMetalQueue(brokenComp);
+    assert(atomic_load(&gDetectedMetalCompositor) == 1);
+    CVPixelBufferRef pbFail = makeIOSurfaceBackedBGRAPixelBuffer(64, 64, 0xFF112233);
+    uint64_t dropsBefore = atomic_load(&gStatMetalSyncDrops);
+    AMEditorPerfEncodeAndStorePixelBuffer(pbFail, sid, 5, gen, tok, fg, NO, 20.0f);
+    dispatch_sync(gEncodeQueue, ^{});
+    assert(atomic_load(&gStatMetalSyncDrops) == dropsBefore + 1);
+    assert(AMEditorPerfLookupFrameFiltered(sid, 5, 0, YES) == nil);
+    CVPixelBufferRelease(pbFail);
+
+    // 2) Real Build 865 AMCompositor.compImpl -> AMCompositorMetal.commandQueue probe + async GPU completion gate!
+    AMEditorPerfClearAuditMetalQueueOverride();
+    AuditMockMTLCommandQueue *mockQueue = [[AuditMockMTLCommandQueue alloc] init];
+    _TtC12AlightMotion17AMCompositorMetal *metalImpl = [[_TtC12AlightMotion17AMCompositorMetal alloc] init];
+    metalImpl->device = mockQueue.device;
+    metalImpl->commandQueue = mockQueue;
+    AuditMetalHostAMCompositor *metalComp = [[AuditMetalHostAMCompositor alloc] init];
+    metalComp->compImpl = metalImpl;
+    AMEditorPerfProbeCompositorMetalQueue(metalComp);
+    assert(atomic_load(&gDetectedMetalCompositor) == 1);
+
+    // CPU bytes start as 0x00000000 (simulating unfinished TBDR transparent tiles!);
+    // GPU will only populate 0xFFEE8822 upon Blit completion.
+    CVPixelBufferRef pbAsync = makeIOSurfaceBackedBGRAPixelBuffer(64, 64, 0x00000000);
+    uint64_t blitsBefore = atomic_load(&gStatMetalSyncBlits);
+    AMEditorPerfEncodeAndStorePixelBuffer(pbAsync, sid, 7, gen, tok, fg, NO, 25.0f);
+    CVPixelBufferRelease(pbAsync); // Verify zero CVPixelBuffer retention even before GPU completes!
+
+    assert(atomic_load(&gStatMetalSyncBlits) == blitsBefore + 1);
+    AuditMockMTLCommandBuffer *cmd7 = mockQueue.lastCmdBuf;
+    assert(cmd7 != nil && cmd7.committed && cmd7.lastBlit.didEndEncoding);
+
+    // BEFORE GPU completes: frame MUST NOT be stored in cache (prevents torn TBDR tiles)!
+    dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrameFiltered(sid, 7, 0, YES) == nil);
+
+    // AFTER GPU completes: frame commits with full GPU pixels!
+    [cmd7 simulateGPUFinishWithStatus:MTLCommandBufferStatusCompleted fillBGRA:0xFFEE8822];
+    dispatch_sync(gEncodeQueue, ^{});
+    AMCachedPreviewFrame *stored7 = AMEditorPerfLookupFrameFiltered(sid, 7, 0, YES);
+    assert(stored7 != nil && stored7.width == 64 && stored7.height == 64);
+
+    // 3) Decode aspect guard: 1:1 cached frame MUST fail-closed into 2:1 output buffer, succeed into 1:1 output buffer with exact pixels!
+    CVPixelBufferRef dstMismatch = makeIOSurfaceBackedBGRAPixelBuffer(128, 64, 0x00000000);
+    assert(AMEditorPerfDecodeFrameIntoPixelBuffer(stored7, dstMismatch) == NO);
+    CVPixelBufferRelease(dstMismatch);
+
+    CVPixelBufferRef dstMatch = makeIOSurfaceBackedBGRAPixelBuffer(96, 96, 0x00000000);
+    assert(AMEditorPerfDecodeFrameIntoPixelBuffer(stored7, dstMatch) == YES);
+    assert(CVPixelBufferLockBaseAddress(dstMatch, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
+    uint32_t firstPx = *(const uint32_t *)CVPixelBufferGetBaseAddress(dstMatch);
+    CVPixelBufferUnlockBaseAddress(dstMatch, kCVPixelBufferLock_ReadOnly);
+    assert(firstPx == 0xFFEE8822);
+    CVPixelBufferRelease(dstMatch);
+
+    // 4) GPU command buffer error MUST fail-closed (no store, drop count increments)!
+    CVPixelBufferRef pbErr = makeIOSurfaceBackedBGRAPixelBuffer(64, 64, 0xFF00FF00);
+    uint64_t dropsErrBefore = atomic_load(&gStatMetalSyncDrops);
+    AMEditorPerfEncodeAndStorePixelBuffer(pbErr, sid, 8, gen, tok, fg, NO, 25.0f);
+    CVPixelBufferRelease(pbErr);
+    AuditMockMTLCommandBuffer *cmd8 = mockQueue.lastCmdBuf;
+    assert(cmd8 != nil && cmd8 != cmd7);
+    [cmd8 simulateGPUFinishWithStatus:MTLCommandBufferStatusError fillBGRA:0xFF00FF00];
+    dispatch_sync(gEncodeQueue, ^{});
+    assert(atomic_load(&gStatMetalSyncDrops) == dropsErrBefore + 1);
+    assert(AMEditorPerfLookupFrameFiltered(sid, 8, 0, YES) == nil);
+
+    // 5) 0.17s startup placeholder session MUST refuse frame storage!
+    os_unfair_lock_lock(&gCacheLock);
+    gCachedDurationSec = 0.17;
+    os_unfair_lock_unlock(&gCacheLock);
+    assert(AMEditorPerfIsStartupPlaceholderSession() == YES);
+    CVPixelBufferRef pbPH = makeIOSurfaceBackedBGRAPixelBuffer(64, 64, 0xFF445566);
+    uint64_t blitsPHBefore = atomic_load(&gStatMetalSyncBlits);
+    AMEditorPerfEncodeAndStorePixelBuffer(pbPH, sid, 9, gen, tok, fg, NO, 10.0f);
+    CVPixelBufferRelease(pbPH);
+    assert(atomic_load(&gStatMetalSyncBlits) == blitsPHBefore);
+    assert(AMEditorPerfLookupFrameFiltered(sid, 9, 0, YES) == nil);
+
+    os_unfair_lock_lock(&gCacheLock);
+    gCachedDurationSec = 10.0;
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    os_unfair_lock_unlock(&gCacheLock);
+    AMEditorPerfSetAuditMetalQueueOverride(nil, NO);
+    printf("PASS [V18-METAL-GPU-SYNC-AND-FAIL-CLOSED]: AMCompositorMetal queue probe, async GPU completion gate, error/missing-queue fail-closed, aspect decode guard & placeholder guard verified\n");
+}
+
+static void test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"am_v18_fp_%d_%llu", getpid(), (unsigned long long)CFAbsoluteTimeGetCurrent()]];
+    NSString *projDir = [tmpRoot stringByAppendingPathComponent:@"projects"];
+    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"disk_cache"];
+    NSString *mediaDir = [tmpRoot stringByAppendingPathComponent:@"media"];
+    assert([fm createDirectoryAtPath:projDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:diskDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:mediaDir withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    NSString *clipA = [mediaDir stringByAppendingPathComponent:@"clip_a.mp4"];
+    NSString *clipB = [mediaDir stringByAppendingPathComponent:@"clip_b.mp4"];
+    assert([[@"MEDIA_A" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:clipA atomically:YES]);
+    assert([[@"MEDIA_B" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:clipB atomically:YES]);
+
+    // Real iOS Build 865 scenario: XML canvas is 1920x1080 (16:9), while preview AVVideoComposition.renderSize is portrait viewport 1170x1050 (1.114)!
+    NSString *xmlTarget = @"<scene title=\"你讨厌和我在一起吗qwq2\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"10000\">"
+                          @"<video src=\"ammedia:clip_a.mp4\" startTime=\"0\" endTime=\"10000\"/></scene>";
+    NSString *xmlDistractor = @"<scene title=\"干扰工程\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"10000\">"
+                              @"<video src=\"ammedia:clip_b.mp4\" startTime=\"0\" endTime=\"10000\"/></scene>";
+    assert([xmlTarget writeToFile:[projDir stringByAppendingPathComponent:@"target.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert([xmlDistractor writeToFile:[projDir stringByAppendingPathComponent:@"other.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+
+    gAuditProjectLibraryDirOverride = projDir;
+    gAuditDiskCacheDirOverride = diskDir;
+    gAuditRendererIdentityOverride = @"v18-test-renderer";
+    gAuditCloudEffectsStateProviderSet = YES;
+    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * {
+        return @{ @"ok": @YES, @"digest": @"v18-cloud-digest" };
+    };
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(replaceCurrentItemWithPlayerItem:),
+                         (IMP)hooked_AVPlayer_replaceItem, (IMP *)&orig_AVPlayer_replaceItem);
+
+    AVAsset *(^makeMediaAsset)(NSString *, double) = ^AVAsset *(NSString *path, double durSec) {
+        AVAsset *a = [[AVAsset alloc] init];
+        a.mockDuration = CMTimeMakeWithSeconds(durSec, 600);
+        AVAssetTrackSegment *seg = [[AVAssetTrackSegment alloc] init];
+        seg.sourceURL = [NSURL fileURLWithPath:path];
+        AVAssetTrack *tr = [[AVAssetTrack alloc] init];
+        tr.mediaType = @"vide";
+        tr.segments = @[seg];
+        a.tracks = @[tr];
+        return a;
+    };
+
+    // Session 1: 1170x1050 viewport renderSize MUST match 1920x1080 XML via fps+dur+mediaNames!
+    UINavigationController *nav1 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc1 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav1.viewControllers = @[vc1];
+    vc1.navigationController = nav1;
+    _TtC12AlightMotion18ProjectPreviewView *pv1 = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 350)];
+    [vc1.view addSubview:pv1];
+    AuditMockPlayer *p1 = [[AuditMockPlayer alloc] init];
+    AuditMockPlayerItem *it1 = [[AuditMockPlayerItem alloc] initWithAsset:makeMediaAsset(clipA, 10.0)];
+    AVMutableVideoComposition *vcComp1 = [AVMutableVideoComposition videoComposition];
+    vcComp1.renderSize = CGSizeMake(1170, 1050); // Portrait viewport aspect != XML 16:9!
+    vcComp1.frameDuration = CMTimeMake(1, 30);
+    vcComp1.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    it1.mockComp = vcComp1;
+    p1.mockItem = it1;
+    [pv1.playerLayer setPlayer:p1];
+    [vc1 viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gActiveProjectFingerprint.length == 64);
+    assert([gActiveProjectXMLName isEqualToString:@"target.xml"]);
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid1 = gProjectSessionID, gen1 = gCacheGenerationLocked, tok1 = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg1 = atomic_load(&gAppForegroundEpoch);
+    for (int i = 0; i < 4; i++) {
+        assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(i, gen1), sid1, gen1, tok1, fg1, YES, kAMCacheMaxBytesNormal));
+    }
+    vc1.navigationController = nil;
+    vc1.isMovingFromParentViewController = YES;
+    [vc1 viewDidDisappear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gParkedCacheSnapshot != nil && gParkedCacheSnapshot.frames.count == 4);
+    assert([fm fileExistsAtPath:[diskDir stringByAppendingPathComponent:@"snapshot_v2.bin"]]);
+
+    // Session 2: re-enter with same 1170x1050 viewport -> restores 4 frames marked fromRestoredSnapshot=YES!
+    UINavigationController *nav2 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc2 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav2.viewControllers = @[vc2];
+    vc2.navigationController = nav2;
+    _TtC12AlightMotion18ProjectPreviewView *pv2 = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 350)];
+    [vc2.view addSubview:pv2];
+    AuditMockPlayer *p2 = [[AuditMockPlayer alloc] init];
+    AuditMockPlayerItem *it2 = [[AuditMockPlayerItem alloc] initWithAsset:makeMediaAsset(clipA, 10.0)];
+    AVMutableVideoComposition *vcComp2 = [AVMutableVideoComposition videoComposition];
+    vcComp2.renderSize = CGSizeMake(1170, 1050);
+    vcComp2.frameDuration = CMTimeMake(1, 30);
+    vcComp2.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    it2.mockComp = vcComp2;
+    p2.mockItem = it2;
+    [pv2.playerLayer setPlayer:p2];
+    [vc2 viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gFrameCache.count == 4);
+    AMCachedPreviewFrame *restored0 = gFrameCache[@(0)];
+    assert(restored0 != nil && restored0.fromRestoredSnapshot == YES);
+
+    vc2.navigationController = nil;
+    vc2.isMovingFromParentViewController = YES;
+    [vc2 viewDidDisappear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
+
+    // Session 3: media-less ambiguous projects without visible title MUST fail-closed!
+    NSString *vec1 = @"<scene title=\"矢量A\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"12000\"/>";
+    NSString *vec2 = @"<scene title=\"矢量B\" width=\"1920\" height=\"1080\" fps=\"30\" totalTime=\"12000\"/>";
+    assert([vec1 writeToFile:[projDir stringByAppendingPathComponent:@"vec1.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert([vec2 writeToFile:[projDir stringByAppendingPathComponent:@"vec2.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+
+    UINavigationController *nav3 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc3 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav3.viewControllers = @[vc3];
+    vc3.navigationController = nav3;
+    _TtC12AlightMotion18ProjectPreviewView *pv3 = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 350)];
+    [vc3.view addSubview:pv3];
+    AuditMockPlayer *p3 = [[AuditMockPlayer alloc] init];
+    AVAsset *vecAsset = [[AVAsset alloc] init];
+    vecAsset.mockDuration = CMTimeMakeWithSeconds(12.0, 600);
+    AuditMockPlayerItem *it3 = [[AuditMockPlayerItem alloc] initWithAsset:vecAsset];
+    AVMutableVideoComposition *vcComp3 = [AVMutableVideoComposition videoComposition];
+    vcComp3.renderSize = CGSizeMake(1170, 1050);
+    vcComp3.frameDuration = CMTimeMake(1, 30);
+    vcComp3.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    it3.mockComp = vcComp3;
+    p3.mockItem = it3;
+    [pv3.playerLayer setPlayer:p3];
+    [vc3 viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gActiveProjectFingerprint == nil); // Ambiguous media-less projects without title -> fail-closed!
+
+    vc3.navigationController = nil;
+    vc3.isMovingFromParentViewController = YES;
+    [vc3 viewDidDisappear:NO];
+
+    gAuditProjectLibraryDirOverride = nil;
+    gAuditDiskCacheDirOverride = nil;
+    gAuditRendererIdentityOverride = nil;
+    gAuditCloudEffectsStateProviderSet = NO;
+    gAuditCloudEffectsStateProvider = nil;
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS [V18-VIEWPORT-ASPECT-XML-MATCH]: Portrait preview viewport renderSize matches 16:9 XML via fps+dur+mediaNames, restores snapshot with fromRestoredSnapshot=YES, and ambiguous media-less projects fail-closed\n");
+}
+
+static void test_v18_set_comp_reused_instruction_paired_scale_restore_and_prerender_why(void) {
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    gClsAMCompositor = _TtC12AlightMotion12AMCompositor.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+    AMEditorPerfSafeHook(AuditMockPlayerItem.class, @selector(setVideoComposition:),
+                         (IMP)hooked_AVPlayerItem_setVideoComp, (IMP *)&orig_AVPlayerItem_setVideoComp);
+    AMEditorPerfSafeHook(gClsAMCompositor, @selector(startVideoCompositionRequest:),
+                         (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithComposedVideoFrame:),
+                         (IMP)hooked_AVRequest_finishFrame, (IMP *)&orig_AVRequest_finishFrame);
+
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *pv = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:pv];
+
+    _TtC12AlightMotion17AMCompInstruction *sharedInstr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
+    comp1.renderSize = CGSizeMake(1920, 1080);
+    comp1.frameDuration = CMTimeMake(1, 30);
+    comp1.instructions = @[sharedInstr];
+
+    AVAsset *asset = [[AVAsset alloc] init];
+    asset.mockDuration = CMTimeMakeWithSeconds(5.0, 600);
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:asset];
+    item.mockComp = comp1;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [pv.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+
+    // Enter draft 0.50f (mutates sharedInstr to renderScale=0.50, reverseScale=2.0)
+    AMEditorPerfRequestScale(0.50f, NO);
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive && fabsf(sharedInstr->renderScale - 0.50f) < 0.01f && fabs(sharedInstr->reverseScale - 2.0) < 0.01);
+
+    // Case 1: Native setVideoComposition with rs=1.00 REUSING sharedInstr while zero in-flight -> MUST restore renderScale/reverseScale to 1.0 immediately!
+    AVMutableVideoComposition *compNative1 = [AVMutableVideoComposition videoComposition];
+    compNative1.renderSize = CGSizeMake(1920, 1080);
+    compNative1.frameDuration = CMTimeMake(1, 30);
+    compNative1.renderScale = 1.0f;
+    compNative1.instructions = @[sharedInstr];
+    [item setVideoComposition:compNative1];
+    assert(!gDraftModeActive && fabsf(sharedInstr->renderScale - 1.0f) < 0.01f && fabs(sharedInstr->reverseScale - 1.0) < 0.01);
+
+    // Case 2: Re-enter draft 0.50f, start an in-flight render on sharedInstr, then native setVideoComposition(rs=1.00) arrives!
+    // Must respect zero-in-flight fence (no mutation while in-flight), then restore 1.0 when in-flight finishes!
+    AMEditorPerfRequestScale(0.50f, NO);
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive && fabsf(sharedInstr->renderScale - 0.50f) < 0.01f);
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = item.videoComposition;
+    rc.renderScale = 0.50f;
+    AuditTrackableRequest *inFlightReq = [[AuditTrackableRequest alloc] init];
+    inFlightReq.renderContext = rc;
+    inFlightReq.videoCompositionInstruction = sharedInstr;
+    inFlightReq.compositionTime = CMTimeMake(10, 30);
+    [compObj startVideoCompositionRequest:inFlightReq];
+    assert(gInFlightOrigInstrRenders == 1);
+
+    AVMutableVideoComposition *compNative2 = [AVMutableVideoComposition videoComposition];
+    compNative2.renderSize = CGSizeMake(1920, 1080);
+    compNative2.frameDuration = CMTimeMake(1, 30);
+    compNative2.renderScale = 1.0f;
+    compNative2.instructions = @[sharedInstr];
+    [item setVideoComposition:compNative2];
+    // While in-flight: scale MUST remain 0.50f (zero-in-flight fence preserved!) and gPendingRestoreFull MUST stay YES!
+    assert(fabsf(sharedInstr->renderScale - 0.50f) < 0.01f);
+    assert(gPendingRestoreFull == YES);
+
+    CVPixelBufferRef finPB = [rc newPixelBuffer];
+    [inFlightReq finishWithComposedVideoFrame:finPB];
+    CVPixelBufferRelease(finPB);
+    drainMainRunLoop(0.08);
+    assert(!gDraftModeActive && fabsf(sharedInstr->renderScale - 1.0f) < 0.01f && fabs(sharedInstr->reverseScale - 1.0) < 0.01);
+
+    // Case 3: Pre-render uses maximumSize=CGSizeZero AND safely reschedules after transient live-render yield!
+    AMEditorPerfCancelPreRender();
+    atomic_store(&gAuditPreRenderGenInitCount, 0);
+    atomic_store(&gAuditPreRenderCopyCallCount, 0);
+    atomic_store(&gAuditPreRenderReturnValidCGImage, true);
+    gAuditLastPreRenderMaxSize = CGSizeMake(999, 999);
+    gLastInteractionAt = 0;
+    gAuditPreRenderCopyObserver = ^(int copyIdx) {
+        if (copyIdx == 1) {
+            // Simulate a transient live frame arriving mid-prerender -> triggers why=live yield
+            atomic_store(&gActiveLiveRenders, 1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{
+                atomic_store(&gActiveLiveRenders, 0);
+            });
+        }
+    };
+    AMEditorPerfSchedulePreRenderAfterIdle(0.05);
+    drainMainRunLoop(0.95);
+    gAuditPreRenderCopyObserver = nil;
+    atomic_store(&gAuditPreRenderReturnValidCGImage, false);
+    atomic_store(&gActiveLiveRenders, 0);
+    AMEditorPerfCancelPreRender();
+    assert(gAuditLastPreRenderMaxSize.width == 0 && gAuditLastPreRenderMaxSize.height == 0);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) >= 2);
+    assert(atomic_load(&gAuditPreRenderCopyCallCount) >= 2);
+
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V18-SET-COMP-PAIRED-SCALE-AND-PRE-WHY]: Reused instruction paired scale restore (zero-in-flight & fenced), maximumSize=CGSizeZero & transient live-yield prerender auto-resume verified\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
         gDeferredDurationLoads = [NSMutableArray array];
+        gMetalReadbackPool = [NSMutableArray arrayWithCapacity:2];
+        // Legacy non-Metal mock tests run on CPU-backed CVPixelBuffers; dedicated v18 Metal test clears this override!
+        AMEditorPerfSetAuditMetalQueueOverride(nil, NO);
         gEncodeQueue = dispatch_queue_create("com.amproj.audit.encode", DISPATCH_QUEUE_SERIAL);
         gPreRenderQueue = dispatch_queue_create("com.amproj.audit.prerender", DISPATCH_QUEUE_SERIAL);
         gDiskCacheQueue = dispatch_queue_create("com.amproj.audit.diskcache", DISPATCH_QUEUE_SERIAL);
@@ -5097,7 +5689,10 @@ int main(void) {
         test_v17_output_dependency_fingerprint_cloud_renderer_font_image_and_fail_closed(); fflush(stdout);
         test_v17_startup_placeholder_hydration_and_real_duration_edit_isolation(); fflush(stdout);
         test_v17_mem_warn_preserves_deferred_duration_during_playback_and_internal_resume_scale(); fflush(stdout);
-        printf("ALL 25 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v18_metal_gpu_sync_probe_fail_closed_and_decode_aspect_guard(); fflush(stdout);
+        test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(); fflush(stdout);
+        test_v18_set_comp_reused_instruction_paired_scale_restore_and_prerender_why(); fflush(stdout);
+        printf("ALL 28 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }
@@ -5222,6 +5817,9 @@ def run_macos_objc_behavior_suite() -> None:
                 "-framework", "CoreMedia",
                 "-framework", "CoreVideo",
                 "-framework", "Accelerate",
+                "-framework", "Metal",
+                "-framework", "IOSurface",
+                "-framework", "ImageIO",
                 "-lcompression",
                 "-o", str(perf_test_exe),
             ],

@@ -20,6 +20,7 @@ LOADER_CFLAGS = -arch arm64 -dynamiclib -isysroot $(SDK) \
 LDLIBS = -L$(SDK)/usr/lib/swift -L$(SWIFT_LIBDIR) -Wl,-rpath,/usr/lib/swift \
          -framework Foundation -framework UIKit -framework QuartzCore \
          -framework CoreGraphics -framework CoreVideo -framework Accelerate -framework Photos -framework AVFoundation -framework CoreMedia \
+         -framework Metal -framework IOSurface -framework ImageIO \
          -framework UniformTypeIdentifiers -framework SafariServices -lz -lcompression
 
 .PHONY: all clean legacy-loader
