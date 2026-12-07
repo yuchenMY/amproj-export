@@ -6866,6 +6866,10 @@ static void test_v20_play_adapt_upfront_single_step_and_midplay_cache_guard(void
     assert(!gDraftModeActive && fabsf(instr->renderScale - 1.0f) < 0.01f);
 
     // 2) Negative: High forward cache coverage (>=70% in [curFrame..curFrame+45]) keeps 1.00 full quality at play start!
+    os_unfair_lock_lock(&gCacheLock);
+    gen = gCacheGenerationLocked;
+    tok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
     for (int f = 0; f <= 35; f++) { // 36/46 = 78.3% >= 70%
         assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(f, gen), sid, gen, tok, fg, YES, kAMCacheMaxBytesNormal));
     }
@@ -7048,9 +7052,11 @@ static void test_v20_disk_restore_prerender_yield_and_high_mem_48mb_cap(void) {
     // Finish disk restore -> deferred prerender automatically schedules after 0.45s
     AMEditorPerfEndDiskRestoreInFlight(NO);
     assert(atomic_load(&gDiskRestoreInFlight) == false);
-    drainMainRunLoop(0.60);
+    drainMainRunLoop(0.70);
+    dispatch_sync(gPreRenderQueue, ^{});
     assert(atomic_load(&gAuditPreRenderGenInitCount) >= 1);
     AMEditorPerfCancelPreRender();
+    dispatch_sync(gPreRenderQueue, ^{});
 
     // 2) Active prerender loop immediately stops with why=disk_restore if disk restore starts mid-flight
     atomic_store(&gAuditPreRenderCopyCallCount, 0);
