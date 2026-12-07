@@ -3147,8 +3147,6 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
 
     void (^dispatchResolve)(NSSet<NSString *> *visibleTitles, NSString * _Nullable authXMLPath) = ^(NSSet<NSString *> *visibleTitles, NSString * _Nullable authXMLPath) {
         dispatch_async(gDiskCacheQueue, ^{
-            BOOL restoredAny = NO;
-            @try {
             if (sessionID != atomic_load(&gProjectSessionIDFast) ||
                 fgEpoch != atomic_load(&gAppForegroundEpoch) ||
                 !atomic_load(&gAppInForeground) ||
@@ -3455,7 +3453,6 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
                                     [fp substringToIndex:12]]);
 
             if (restoredFromRam > 0) {
-                restoredAny = YES;
                 atomic_fetch_add(&gStatRestoredFrames, (uint64_t)restoredFromRam);
                 atomic_fetch_add(&gStatCacheMutationSeq, 1);
                 AMEditorPerfUpdateCacheBarOnMain();
@@ -3466,74 +3463,59 @@ static void AMEditorPerfScheduleProjectFingerprintAndRestore(AVPlayerItem * _Nul
             }
 
             if (needDiskTry) {
-                AMParkedFrameSnapshot *diskSnap = AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(fp);
-                if (diskSnap) {
+                // v20: 仅当目标工程确实存在磁盘快照候选文件时才置 gDiskRestoreInFlight 抑制并发 pre.start，
+                // 避免冷工程/失败 FP 重试误挡正常空闲预渲染！
+                NSString *poolCand = AMEditorPerfDiskSnapshotPathForFingerprint(fp);
+                NSString *legacyCand = AMEditorPerfLegacyDiskSnapshotV2Path();
+                struct stat candSt;
+                BOOL hasDiskCand = (poolCand.length > 0 && stat(poolCand.fileSystemRepresentation, &candSt) == 0 && S_ISREG(candSt.st_mode)) ||
+                                   (legacyCand.length > 0 && stat(legacyCand.fileSystemRepresentation, &candSt) == 0 && S_ISREG(candSt.st_mode));
+                if (hasDiskCand) {
+                    AMEditorPerfBeginDiskRestoreInFlight();
                     NSUInteger restoredFromDisk = 0;
-                    os_unfair_lock_lock(&gCacheLock);
-                    restoredFromDisk = AMEditorPerfApplyRestoredSnapshotLocked(diskSnap, sessionID, baseGen, fps, dur);
-                    os_unfair_lock_unlock(&gCacheLock);
-                    if (restoredFromDisk > 0) {
-                        restoredAny = YES;
-                        atomic_fetch_add(&gStatRestoredFrames, (uint64_t)restoredFromDisk);
-                        atomic_fetch_add(&gStatCacheMutationSeq, 1);
-                        AMEditorPerfUpdateCacheBarOnMain();
-                        AMEditorPerfTraceEvent(@"cache.restore",
-                                               [NSString stringWithFormat:@"src=disk f=%lu fp=%@",
-                                                (unsigned long)restoredFromDisk, [fp substringToIndex:12]]);
+                    @try {
+                        AMParkedFrameSnapshot *diskSnap = AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(fp);
+                        if (diskSnap) {
+                            os_unfair_lock_lock(&gCacheLock);
+                            restoredFromDisk = AMEditorPerfApplyRestoredSnapshotLocked(diskSnap, sessionID, baseGen, fps, dur);
+                            os_unfair_lock_unlock(&gCacheLock);
+                            if (restoredFromDisk > 0) {
+                                atomic_fetch_add(&gStatRestoredFrames, (uint64_t)restoredFromDisk);
+                                atomic_fetch_add(&gStatCacheMutationSeq, 1);
+                                AMEditorPerfUpdateCacheBarOnMain();
+                                AMEditorPerfTraceEvent(@"cache.restore",
+                                                       [NSString stringWithFormat:@"src=disk f=%lu fp=%@",
+                                                        (unsigned long)restoredFromDisk, [fp substringToIndex:12]]);
+                            }
+                        }
+                    } @finally {
+                        AMEditorPerfEndDiskRestoreInFlight(restoredFromDisk > 0);
                     }
                 }
-            }
-            } @finally {
-                AMEditorPerfEndDiskRestoreInFlight(restoredAny);
             }
         });
     };
 
-    AMEditorPerfBeginDiskRestoreInFlight();
     if (projectVC && NSThread.isMainThread) {
-        BOOL dispatched = NO;
-        @try {
-            NSMutableSet<NSString *> *titles = [NSMutableSet set];
-            if (projectVC.viewIfLoaded) {
-                AMEditorPerfCollectVisibleTextsFromView(projectVC.viewIfLoaded, 0, titles);
-            }
-            NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(projectVC);
-            dispatchResolve(titles, authPath);
-            dispatched = YES;
-        } @finally {
-            if (!dispatched) {
-                AMEditorPerfEndDiskRestoreInFlight(NO);
-            }
+        NSMutableSet<NSString *> *titles = [NSMutableSet set];
+        if (projectVC.viewIfLoaded) {
+            AMEditorPerfCollectVisibleTextsFromView(projectVC.viewIfLoaded, 0, titles);
         }
+        NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(projectVC);
+        dispatchResolve(titles, authPath);
     } else if (projectVC) {
         __weak UIViewController *weakVC = projectVC;
         dispatch_async(dispatch_get_main_queue(), ^{
-            BOOL dispatched = NO;
-            @try {
-                NSMutableSet<NSString *> *titles = [NSMutableSet set];
-                UIViewController *vcStrong = weakVC;
-                if (vcStrong && vcStrong.viewIfLoaded) {
-                    AMEditorPerfCollectVisibleTextsFromView(vcStrong.viewIfLoaded, 0, titles);
-                }
-                NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(vcStrong);
-                dispatchResolve(titles, authPath);
-                dispatched = YES;
-            } @finally {
-                if (!dispatched) {
-                    AMEditorPerfEndDiskRestoreInFlight(NO);
-                }
+            NSMutableSet<NSString *> *titles = [NSMutableSet set];
+            UIViewController *vcStrong = weakVC;
+            if (vcStrong && vcStrong.viewIfLoaded) {
+                AMEditorPerfCollectVisibleTextsFromView(vcStrong.viewIfLoaded, 0, titles);
             }
+            NSString *authPath = AMEditorPerfAuthoritativeXMLPathForProjectVC(vcStrong);
+            dispatchResolve(titles, authPath);
         });
     } else {
-        BOOL dispatched = NO;
-        @try {
-            dispatchResolve([NSSet set], nil);
-            dispatched = YES;
-        } @finally {
-            if (!dispatched) {
-                AMEditorPerfEndDiskRestoreInFlight(NO);
-            }
-        }
+        dispatchResolve([NSSet set], nil);
     }
 }
 
