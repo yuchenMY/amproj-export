@@ -341,7 +341,8 @@ typedef NS_OPTIONS(NSUInteger, UISwipeGestureRecognizerDirection) {
 + (UIApplication *)sharedApplication;
 @end
 
-static inline CGContextRef _Nullable UIGraphicsGetCurrentContext(void) { return NULL; }
+extern CGContextRef _Nullable gAuditGraphicsContext;
+static inline CGContextRef _Nullable UIGraphicsGetCurrentContext(void) { return gAuditGraphicsContext; }
 '''
 
 UIKIT_IMPL = r'''
@@ -356,6 +357,7 @@ NSNotificationName const UIApplicationDidReceiveMemoryWarningNotification = @"UI
 NSAttributedStringKey const NSFontAttributeName = @"NSFont";
 NSAttributedStringKey const NSForegroundColorAttributeName = @"NSColor";
 NSAttributedStringKey const NSParagraphStyleAttributeName = @"NSParagraphStyle";
+CGContextRef _Nullable gAuditGraphicsContext = NULL;
 
 @implementation NSMutableParagraphStyle @end
 
@@ -2768,6 +2770,7 @@ static void test_v12_prerender_idle_wake_after_late_frame_and_cancellations(void
     player1.mockItem = item1;
     [preview1.playerLayer setPlayer:player1];
     [vc1 viewWillAppear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
 
     _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
     compObj.asyncRenderBlock = nil; // keep request in-flight until we explicitly finish it!
@@ -3192,6 +3195,7 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
     player1.mockItem = item1;
     [preview1.playerLayer setPlayer:player1];
     [vc1 viewWillAppear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
 
     _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
     compObj.asyncRenderBlock = nil; // keep A in-flight until we finish it!
@@ -3970,6 +3974,7 @@ static void test_v15_thermal_critical_prerender_cap_and_cancellations(void) {
     player.mockItem = item;
     [preview.playerLayer setPlayer:player];
     [vc viewWillAppear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
     AMEditorPerfCancelPreRender();
     dispatch_sync(gPreRenderQueue, ^{});
 
@@ -5496,7 +5501,8 @@ static void test_v18_viewport_aspect_xml_fingerprint_match_and_disambiguation(vo
     [vc1 viewDidDisappear:NO];
     dispatch_sync(gDiskCacheQueue, ^{});
     assert(gParkedCacheSnapshot != nil && gParkedCacheSnapshot.frames.count == 4);
-    assert([fm fileExistsAtPath:[diskDir stringByAppendingPathComponent:@"snapshot_v2.bin"]]);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotFilePath()]);
+    assert(![fm fileExistsAtPath:[diskDir stringByAppendingPathComponent:@"snapshot_v2.bin"]]);
 
     // Session 2: re-enter with same 1170x1050 viewport -> restores 4 frames marked fromRestoredSnapshot=YES!
     UINavigationController *nav2 = [[UINavigationController alloc] init];
@@ -5660,6 +5666,7 @@ static void test_v18_set_comp_reused_instruction_paired_scale_restore_and_preren
     assert(!gDraftModeActive && fabsf(sharedInstr->renderScale - 1.0f) < 0.01f && fabs(sharedInstr->reverseScale - 1.0) < 0.01);
 
     // Case 3: Pre-render uses maximumSize=CGSizeZero AND safely reschedules after transient live-render yield!
+    dispatch_sync(gDiskCacheQueue, ^{});
     AMEditorPerfCancelPreRender();
     atomic_store(&gAuditPreRenderGenInitCount, 0);
     atomic_store(&gAuditPreRenderCopyCallCount, 0);
@@ -5789,7 +5796,7 @@ static void test_v18_p2_1_first_cloud_activation_invalidates_stale_live_preserve
     vc0.isMovingFromParentViewController = YES;
     [vc0 viewDidDisappear:NO];
     dispatch_sync(gDiskCacheQueue, ^{});
-    NSString *snapPath = [diskDir stringByAppendingPathComponent:@"snapshot_v2.bin"];
+    NSString *snapPath = AMEditorPerfDiskSnapshotFilePath();
     assert([fm fileExistsAtPath:snapPath]);
 
     // Step 2: Simulate cold process launch (gLastObservedCloudEffectsDigest == nil, RAM parked empty, cloud catalog not ready yet -> invalid/empty).
@@ -6276,7 +6283,7 @@ static void test_v19_p2_no_viewport_tiebreak_and_authoritative_identity(void) {
     vcPos.isMovingFromParentViewController = YES;
     [vcPos viewDidDisappear:NO];
     dispatch_sync(gDiskCacheQueue, ^{});
-    assert([fm fileExistsAtPath:[diskDir stringByAppendingPathComponent:@"snapshot_v2.bin"]]);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotFilePath()]);
 
     // 3) NEGATIVE 2: Authoritative projB.xml captured, but composition has mismatched duration (15s vs 10s) ->
     //    MUST fail-closed (auth_mismatch) and NEVER fall back to scanning another 15s XML!
@@ -6788,6 +6795,814 @@ static void test_v19_preview_non_edit_gesture_and_scoped_setcomp_preservation(vo
     printf("PASS [V19-PREVIEW-NON-EDIT-GESTURE-AND-SCOPED-SETCOMP]: Non-editing preview gestures preserve cache, and scoped layer edit survives item.set_comp without wiping unrelated frames\n");
 }
 
+static void test_v20_play_adapt_upfront_single_step_and_midplay_cache_guard(void) {
+    AMEditorPerfSetAuditMetalQueueOverride(nil, NO);
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    gClsAMCompositor = _TtC12AlightMotion12AMCompositor.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+    AMEditorPerfSafeHook(AuditMockPlayer.class, @selector(setRate:),
+                         (IMP)hooked_AVPlayer_setRate, (IMP *)&orig_AVPlayer_setRate);
+    AMEditorPerfSafeHook(AuditMockPlayerItem.class, @selector(setVideoComposition:),
+                         (IMP)hooked_AVPlayerItem_setVideoComp, (IMP *)&orig_AVPlayerItem_setVideoComp);
+    AMEditorPerfSafeHook(gClsAMCompositor, @selector(startVideoCompositionRequest:),
+                         (IMP)hooked_AMCompositor_startRequest, (IMP *)&orig_AMCompositor_startRequest);
+    AMEditorPerfSafeHook(AuditTrackableRequest.class, @selector(finishWithComposedVideoFrame:),
+                         (IMP)hooked_AVRequest_finishFrame, (IMP *)&orig_AVRequest_finishFrame);
+
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *pv = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:pv];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1920, 1080); // maxEdge=1920 >= 1200
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[instr];
+    AVAsset *asset = [[AVAsset alloc] init];
+    asset.mockDuration = CMTimeMakeWithSeconds(20.0, 600);
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:asset];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [pv.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = gProjectSessionID;
+    uint64_t gen = gCacheGenerationLocked;
+    uint64_t tok = gPreRenderCancelTokenLocked;
+    gCachedDurationSec = 20.0;
+    gCachedFPS = 30.0;
+    gActiveProjectEffectCount = 13; // Known heavy project (>= 8 effects)
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t fg = atomic_load(&gAppForegroundEpoch);
+
+    // 1) Upfront single-step 0.50f on heavy project (maxEdge>=1200 & effectCount>=8 & empty forward window)
+    player.mockCurrentSec = 0.0;
+    [player setRate:1.0f];
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive == YES);
+    assert(fabsf(gActiveScaledFactor - kAMPlayScaleLow) < 0.01f);
+    assert(fabsf(instr->renderScale - kAMPlayScaleLow) < 0.01f);
+    [player setRate:0.0f];
+    drainMainRunLoop(0.05);
+    assert(!gDraftModeActive && fabsf(instr->renderScale - 1.0f) < 0.01f);
+
+    // 2) Negative: High forward cache coverage (>=70% in [curFrame..curFrame+45]) keeps 1.00 full quality at play start!
+    for (int f = 0; f <= 35; f++) { // 36/46 = 78.3% >= 70%
+        assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(f, gen), sid, gen, tok, fg, YES, kAMCacheMaxBytesNormal));
+    }
+    os_unfair_lock_lock(&gLiveStateLock);
+    gLastLiveRenderCostMS = 38.0;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    player.mockCurrentSec = 0.0;
+    [player setRate:1.0f];
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive == NO);
+    assert(fabsf(gActiveScaledFactor - 1.0f) < 0.01f);
+    assert(fabsf(instr->renderScale - 1.0f) < 0.01f);
+    [player setRate:0.0f];
+    drainMainRunLoop(0.04);
+
+    // 3) Upfront single-step 0.50f via recent single-frame cost >= 25ms when forward window is cold
+    AMEditorPerfClearCache(NO);
+    os_unfair_lock_lock(&gCacheLock);
+    gActiveProjectEffectCount = 0;
+    os_unfair_lock_unlock(&gCacheLock);
+    os_unfair_lock_lock(&gLiveStateLock);
+    gLastLiveRenderCostMS = 27.0;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    [player setRate:1.0f];
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive == YES && fabsf(gActiveScaledFactor - kAMPlayScaleLow) < 0.01f);
+    [player setRate:0.0f];
+    drainMainRunLoop(0.04);
+
+    // 4) Mid-playback negative: >=4 slow misses within 2.0s MUST NOT trigger scale.play_adapt if forward [curFrame..curFrame+45] >= 55% cached!
+    os_unfair_lock_lock(&gLiveStateLock);
+    gLastLiveRenderCostMS = 0.0;
+    gRecentRenderRingCount = 0;
+    gRecentRenderRingIdx = 0;
+    memset(gRecentRenderRingAt, 0, sizeof(gRecentRenderRingAt));
+    gLastPlayScaleAdaptAt = 0;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    atomic_store(&gStatMetalRenderCount, 0);
+    atomic_store(&gStatMetalRenderTotalUS, 0);
+
+    os_unfair_lock_lock(&gCacheLock);
+    gen = gCacheGenerationLocked;
+    tok = gPreRenderCancelTokenLocked;
+    os_unfair_lock_unlock(&gCacheLock);
+    for (int f = 120; f <= 154; f++) { // 35/46 = 76% >= 55% ahead of frame 119
+        assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(f, gen), sid, gen, tok, fg, YES, kAMCacheMaxBytesNormal));
+    }
+    player.mockCurrentSec = 0.0;
+    [player setRate:1.0f];
+    drainMainRunLoop(0.04);
+    assert(!gDraftModeActive);
+
+    _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
+    AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
+    rc.videoComposition = comp;
+    rc.renderScale = 1.0f;
+
+    void (^simulateLiveMiss)(int64_t, double) = ^(int64_t fIdx, double costSec) {
+        AuditTrackableRequest *req = [[AuditTrackableRequest alloc] init];
+        req.renderContext = rc;
+        req.videoCompositionInstruction = instr;
+        req.compositionTime = CMTimeMake(fIdx, 30);
+        [compObj startVideoCompositionRequest:req];
+        AMPreviewRequestTag *tag = objc_getAssociatedObject(req, kAMRequestTagAssocKey);
+        assert(tag != nil);
+        tag.startedAt = CACurrentMediaTime() - costSec;
+        CVPixelBufferRef pb = [rc newPixelBuffer];
+        [req finishWithComposedVideoFrame:pb];
+        CVPixelBufferRelease(pb);
+    };
+
+    for (int64_t f = 116; f <= 119; f++) {
+        simulateLiveMiss(f, 0.045);
+    }
+    drainMainRunLoop(0.06);
+    assert(gDraftModeActive == NO);
+    assert(fabsf(gActiveScaledFactor - 1.0f) < 0.01f);
+
+    // 5) Mid-playback stale miss timestamps (>2.0s old) do NOT count, and real sustained miss (>=4 in 2.0s) with cold forward (<55%) jumps in ONE step to 0.50f!
+    os_unfair_lock_lock(&gLiveStateLock);
+    CFTimeInterval staleTime = CACurrentMediaTime() - 3.5;
+    for (int i = 0; i < gRecentRenderRingCount; i++) {
+        gRecentRenderRingAt[i] = staleTime;
+    }
+    os_unfair_lock_unlock(&gLiveStateLock);
+    simulateLiveMiss(300, 0.042); // only 1 recent miss in last 2.0s -> must stay 1.00
+    drainMainRunLoop(0.05);
+    assert(gDraftModeActive == NO);
+
+    simulateLiveMiss(301, 0.036);
+    simulateLiveMiss(302, 0.038);
+    simulateLiveMiss(303, 0.040); // 4 misses in <=2.0s, avg ~39ms >= 28ms, forward [303..348] = 0% < 55% -> single-step 0.50f!
+    drainMainRunLoop(0.06);
+    assert(gDraftModeActive == YES);
+    assert(fabsf(gActiveScaledFactor - kAMPlayScaleLow) < 0.01f);
+    assert(fabsf(instr->renderScale - kAMPlayScaleLow) < 0.01f);
+
+    // 6) Mid-playback secondary transition (0.62 -> 0.50) is completely eliminated (never double-stalls)
+    os_unfair_lock_lock(&gLiveStateLock);
+    gActiveScaledFactor = kAMPlayScaleMid;
+    gDraftModeActive = YES;
+    gLastPlayScaleAdaptAt = 0;
+    os_unfair_lock_unlock(&gLiveStateLock);
+    for (int64_t f = 400; f <= 403; f++) {
+        simulateLiveMiss(f, 0.055);
+    }
+    drainMainRunLoop(0.06);
+    assert(fabsf(gActiveScaledFactor - kAMPlayScaleMid) < 0.01f);
+
+    [player setRate:0.0f];
+    drainMainRunLoop(0.04);
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V20-PLAY-ADAPT-UPFRONT-AND-NO-MID-STALL]: Upfront single-step 0.50f, >=70%% start & >=55%% mid-play cache guards, 2.0s window & zero double-step verified\n");
+}
+
+static void test_v20_disk_restore_prerender_yield_and_high_mem_48mb_cap(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmpTrace = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"am_v20_restore_trace_%d.log", getpid()]];
+    [fm removeItemAtPath:tmpTrace error:nil];
+    if (!gTraceQueue) {
+        gTraceQueue = dispatch_queue_create("com.amproj.audit.trace", DISPATCH_QUEUE_SERIAL);
+    }
+    gTraceLogPath = tmpTrace;
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+    gLastInteractionAt = 0;
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav.viewControllers = @[vc];
+    vc.navigationController = nav;
+    _TtC12AlightMotion18ProjectPreviewView *pv = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc.view addSubview:pv];
+
+    _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    comp.renderSize = CGSizeMake(1440, 1080);
+    comp.frameDuration = CMTimeMake(1, 30);
+    comp.instructions = @[instr];
+    AVAsset *asset = [[AVAsset alloc] init];
+    asset.mockDuration = CMTimeMakeWithSeconds(20.0, 600);
+    AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:asset];
+    item.mockComp = comp;
+    AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
+    player.mockItem = item;
+    [pv.playerLayer setPlayer:player];
+    [vc viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+
+    // 1) Pre-render scheduling MUST yield while gDiskRestoreInFlight==true and auto-resume once restore finishes
+    AMEditorPerfCancelPreRender();
+    atomic_store(&gAuditPreRenderGenInitCount, 0);
+    atomic_store(&gAuditPreRenderCopyCallCount, 0);
+    atomic_store(&gAuditPreRenderReturnValidCGImage, true);
+
+    AMEditorPerfBeginDiskRestoreInFlight();
+    assert(atomic_load(&gDiskRestoreInFlight) == true);
+    AMEditorPerfSchedulePreRenderAfterIdle(0.03);
+    drainMainRunLoop(0.10);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) == 0);
+    assert(atomic_load(&gPreRenderDeferredForDiskRestore) == true);
+
+    // Finish disk restore -> deferred prerender automatically schedules after 0.45s
+    AMEditorPerfEndDiskRestoreInFlight(NO);
+    assert(atomic_load(&gDiskRestoreInFlight) == false);
+    drainMainRunLoop(0.60);
+    assert(atomic_load(&gAuditPreRenderGenInitCount) >= 1);
+    AMEditorPerfCancelPreRender();
+
+    // 2) Active prerender loop immediately stops with why=disk_restore if disk restore starts mid-flight
+    atomic_store(&gAuditPreRenderCopyCallCount, 0);
+    __block BOOL triggeredRestoreMidLoop = NO;
+    gAuditPreRenderCopyObserver = ^(int copyIdx) {
+        if (copyIdx == 1 && !triggeredRestoreMidLoop) {
+            triggeredRestoreMidLoop = YES;
+            AMEditorPerfBeginDiskRestoreInFlight();
+        }
+    };
+    AMEditorPerfSchedulePreRenderAfterIdle(0.03);
+    drainMainRunLoop(0.20);
+    dispatch_sync(gPreRenderQueue, ^{});
+    gAuditPreRenderCopyObserver = nil;
+    assert(triggeredRestoreMidLoop);
+    AMEditorPerfEndDiskRestoreInFlight(NO);
+    AMEditorPerfCancelPreRender();
+    atomic_store(&gAuditPreRenderReturnValidCGImage, false);
+    dispatch_sync(gTraceQueue, ^{});
+    NSString *traceTxt = [NSString stringWithContentsOfFile:tmpTrace encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    assert([traceTxt containsString:@"why=disk_restore"]);
+
+    // 3) High-memory dynamic cap (>600MB -> tightened to 48MB prioritizing head frames 0..89!)
+    NSData *shared350KB = [NSMutableData dataWithLength:350 * 1024];
+    NSMutableDictionary<NSNumber *, AMCachedPreviewFrame *> *snapFrames = [NSMutableDictionary dictionaryWithCapacity:210];
+    uint64_t totalSnapBytes = 0;
+    for (int f = 0; f < 90; f++) { // Head 0..3s: ~30.8MB, light renderCost=10ms
+        AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
+        fr.frameIndex = f;
+        fr.width = 540; fr.height = 516; fr.rawBytes = 540 * 516 * 4;
+        fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 10.0f;
+        fr.payload = shared350KB;
+        snapFrames[@(f)] = fr;
+        totalSnapBytes += shared350KB.length;
+    }
+    for (int f = 200; f < 320; f++) { // Mid-section: ~41.0MB, heavy renderCost=70ms (total ~71.8MB > 48MB)
+        AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
+        fr.frameIndex = f;
+        fr.width = 540; fr.height = 516; fr.rawBytes = 540 * 516 * 4;
+        fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 70.0f;
+        fr.payload = shared350KB;
+        snapFrames[@(f)] = fr;
+        totalSnapBytes += shared350KB.length;
+    }
+    AMParkedFrameSnapshot *snap = [AMParkedFrameSnapshot new];
+    snap.fingerprint = @"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    snap.fps = 30.0;
+    snap.duration = 20.0;
+    snap.renderSize = CGSizeMake(1440, 1080);
+    snap.totalBytes = totalSnapBytes;
+    snap.frames = snapFrames;
+
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t sid = gProjectSessionID;
+    uint64_t gen = gCacheGenerationLocked;
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    os_unfair_lock_unlock(&gCacheLock);
+
+    atomic_store(&gAuditMemoryFootprintOverrideBytes, 650ULL * 1024ULL * 1024ULL);
+    os_unfair_lock_lock(&gCacheLock);
+    NSUInteger restoredTight = AMEditorPerfApplyRestoredSnapshotLocked(snap, sid, gen, 30.0, 20.0);
+    uint64_t bytesTight = gCacheBytesUsed;
+    BOOL allHeadRestored = YES;
+    for (int f = 0; f < 90; f++) {
+        if (gFrameCache[@(f)] == nil) { allHeadRestored = NO; break; }
+    }
+    os_unfair_lock_unlock(&gCacheLock);
+    assert(restoredTight >= 90 && restoredTight < 210);
+    assert(bytesTight <= kAMRestoreTightMaxBytes);
+    assert(allHeadRestored);
+
+    // 4) Negative (normal memory <=600MB): full 210 frames (~71.8MB) restored without tightening
+    os_unfair_lock_lock(&gCacheLock);
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    gSessionSnapshotRestored = NO;
+    os_unfair_lock_unlock(&gCacheLock);
+    atomic_store(&gAuditMemoryFootprintOverrideBytes, 420ULL * 1024ULL * 1024ULL);
+    os_unfair_lock_lock(&gCacheLock);
+    NSUInteger restoredFull = AMEditorPerfApplyRestoredSnapshotLocked(snap, sid, gen, 30.0, 20.0);
+    uint64_t bytesFull = gCacheBytesUsed;
+    os_unfair_lock_unlock(&gCacheLock);
+    assert(restoredFull == 210);
+    assert(bytesFull == totalSnapBytes);
+
+    atomic_store(&gAuditMemoryFootprintOverrideBytes, 0);
+    gTraceLogPath = nil;
+    [fm removeItemAtPath:tmpTrace error:nil];
+    vc.navigationController = nil;
+    vc.isMovingFromParentViewController = YES;
+    [vc viewDidDisappear:NO];
+    printf("PASS [V20-DISK-RESTORE-NO-PRERENDER-RACE-AND-MEM-CAP]: Disk-restore prerender yield/auto-resume, mid-loop why=disk_restore & >600MB 48MB head-first cap verified\n");
+}
+
+static void test_v20_park_head_anchor_priority_under_80mb_cap(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"am_v20_park_%d_%llu", getpid(), (unsigned long long)CFAbsoluteTimeGetCurrent()]];
+    NSString *libDir = [tmpRoot stringByAppendingPathComponent:@"Library"];
+    NSString *depsDir = [libDir stringByAppendingPathComponent:@"project-dependencies"];
+    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"DiskCache"];
+    assert([fm createDirectoryAtPath:depsDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:diskDir withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    NSString *clipPath = [depsDir stringByAppendingPathComponent:@"v20_park_clip.mp4"];
+    assert([[@"V20_PARK_MEDIA" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:clipPath atomically:YES]);
+    NSString *xmlStr = @"<?xml version='1.0' encoding='UTF-8' ?>\n"
+                       @"<scene title=\"ParkHeadTest\" width=\"1440\" height=\"1080\" fps=\"30\" totalTime=\"20000\">\n"
+                       @"  <media uri=\"am-internal:///v20_park_clip.mp4\" type=\"video/mp4\"/>\n"
+                       @"</scene>\n";
+    assert([xmlStr writeToFile:[libDir stringByAppendingPathComponent:@"park_head.xml"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+
+    gAuditProjectLibraryDirOverride = libDir;
+    gAuditDiskCacheDirOverride = diskDir;
+    gAuditRendererIdentityOverride = @"v20-park-renderer";
+    gAuditCloudEffectsStateProviderSet = YES;
+    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * _Nullable {
+        return @{@"protocol_version": @2, @"catalog_revision": @1, @"release_id": @"r-v20", @"plugins": @[]};
+    };
+    atomic_store(&gAuditMemoryFootprintOverrideBytes, 400ULL * 1024ULL * 1024ULL);
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+
+    AVAsset *(^makeAsset)(void) = ^AVAsset *(void) {
+        AVAsset *a = [[AVAsset alloc] init];
+        a.mockDuration = CMTimeMakeWithSeconds(20.0, 600);
+        AVAssetTrackSegment *seg = [[AVAssetTrackSegment alloc] init];
+        seg.empty = NO;
+        seg.sourceURL = [NSURL fileURLWithPath:clipPath];
+        seg.sourceTrackID = 1;
+        AVAssetTrack *tr = [[AVAssetTrack alloc] init];
+        tr.trackID = 1; tr.mediaType = @"vide"; tr.segments = @[seg];
+        a.tracks = @[tr];
+        return a;
+    };
+
+    UINavigationController *nav1 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc1 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav1.viewControllers = @[vc1];
+    vc1.navigationController = nav1;
+    _TtC12AlightMotion18ProjectPreviewView *pv1 = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc1.view addSubview:pv1];
+    AuditMockPlayer *p1 = [[AuditMockPlayer alloc] init];
+    AuditMockPlayerItem *it1 = [[AuditMockPlayerItem alloc] initWithAsset:makeAsset()];
+    AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
+    comp1.renderSize = CGSizeMake(1440, 1080);
+    comp1.frameDuration = CMTimeMake(1, 30);
+    comp1.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    it1.mockComp = comp1;
+    p1.mockItem = it1;
+    [pv1.playerLayer setPlayer:p1];
+    [vc1 viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(gActiveProjectFingerprint.length == 64);
+
+    // Seed 101.85MB (>80MB park cap):
+    // - Head 0..90 (3.0s @ 30fps, 91 frames, 350KB each = 31.1MB) with LIGHT cost 9ms
+    // - Mid heavy 200..349 (150 frames, 350KB each = 51.3MB) with HEAVY cost 78ms
+    // - Tail light 400..449 (50 frames, 350KB each = 17.1MB) with LIGHT cost 12ms
+    NSData *shared350KB = [NSMutableData dataWithLength:350 * 1024];
+    os_unfair_lock_lock(&gCacheLock);
+    uint64_t gen = gCacheGenerationLocked;
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    for (int f = 0; f <= 90; f++) {
+        AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
+        fr.frameIndex = f; fr.generation = gen;
+        fr.width = 540; fr.height = 405; fr.rawBytes = 540 * 405 * 4;
+        fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 9.0f;
+        fr.payload = shared350KB;
+        gFrameCache[@(f)] = fr;
+        gCacheBytesUsed += shared350KB.length;
+    }
+    for (int f = 200; f < 350; f++) {
+        AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
+        fr.frameIndex = f; fr.generation = gen;
+        fr.width = 540; fr.height = 405; fr.rawBytes = 540 * 405 * 4;
+        fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 78.0f;
+        fr.payload = shared350KB;
+        gFrameCache[@(f)] = fr;
+        gCacheBytesUsed += shared350KB.length;
+    }
+    for (int f = 400; f < 450; f++) {
+        AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
+        fr.frameIndex = f; fr.generation = gen;
+        fr.width = 540; fr.height = 405; fr.rawBytes = 540 * 405 * 4;
+        fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 12.0f;
+        fr.payload = shared350KB;
+        gFrameCache[@(f)] = fr;
+        gCacheBytesUsed += shared350KB.length;
+    }
+    os_unfair_lock_unlock(&gCacheLock);
+
+    vc1.navigationController = nil;
+    vc1.isMovingFromParentViewController = YES;
+    [vc1 viewDidDisappear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
+
+    assert(gParkedCacheSnapshot != nil);
+    assert(gParkedCacheSnapshot.totalBytes <= kAMParkedCacheMaxBytes);
+    // Tier 0 guarantee: ALL 91 head anchor frames [0..90] MUST survive despite low 9ms cost!
+    for (int f = 0; f <= 90; f++) {
+        assert(gParkedCacheSnapshot.frames[@(f)] != nil);
+    }
+    // Tier 1 guarantee: Remaining ~48.9MB filled with heavy 78ms mid frames, NOT light 12ms tail frames!
+    NSUInteger heavyKept = 0, tailLightKept = 0;
+    for (int f = 200; f < 350; f++) {
+        if (gParkedCacheSnapshot.frames[@(f)] != nil) heavyKept++;
+    }
+    for (int f = 400; f < 450; f++) {
+        if (gParkedCacheSnapshot.frames[@(f)] != nil) tailLightKept++;
+    }
+    assert(heavyKept >= 130);
+    assert(tailLightKept == 0);
+
+    // Cold re-enter from disk (drop RAM parked) -> head 0..90 restored 100%!
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    UINavigationController *nav2 = [[UINavigationController alloc] init];
+    _TtC12AlightMotion13ProjectEditVC *vc2 = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+    nav2.viewControllers = @[vc2];
+    vc2.navigationController = nav2;
+    _TtC12AlightMotion18ProjectPreviewView *pv2 = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+    [vc2.view addSubview:pv2];
+    AuditMockPlayer *p2 = [[AuditMockPlayer alloc] init];
+    AuditMockPlayerItem *it2 = [[AuditMockPlayerItem alloc] initWithAsset:makeAsset()];
+    AVMutableVideoComposition *comp2 = [AVMutableVideoComposition videoComposition];
+    comp2.renderSize = CGSizeMake(1440, 1080);
+    comp2.frameDuration = CMTimeMake(1, 30);
+    comp2.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+    it2.mockComp = comp2;
+    p2.mockItem = it2;
+    [pv2.playerLayer setPlayer:p2];
+    [vc2 viewWillAppear:NO];
+    drainMainRunLoop(0.03);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    for (int f = 0; f <= 90; f++) {
+        assert(gFrameCache[@(f)] != nil);
+    }
+
+    vc2.navigationController = nil;
+    vc2.isMovingFromParentViewController = YES;
+    [vc2 viewDidDisappear:NO];
+    dispatch_sync(gDiskCacheQueue, ^{});
+
+    atomic_store(&gAuditMemoryFootprintOverrideBytes, 0);
+    gAuditProjectLibraryDirOverride = nil;
+    gAuditDiskCacheDirOverride = nil;
+    gAuditRendererIdentityOverride = nil;
+    gAuditCloudEffectsStateProviderSet = NO;
+    gAuditCloudEffectsStateProvider = nil;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS [V20-PARK-HEAD-ANCHOR-PRIORITY]: 80MB cache.park strictly preserves all 0..3s head anchor frames ahead of 78ms mid frames and restores 100%% head on re-enter\n");
+}
+
+static void test_v20_multi_project_disk_pool_lru_and_observability(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"am_v20_pool_%d_%llu", getpid(), (unsigned long long)CFAbsoluteTimeGetCurrent()]];
+    NSString *libDir = [tmpRoot stringByAppendingPathComponent:@"Library"];
+    NSString *depsDir = [libDir stringByAppendingPathComponent:@"project-dependencies"];
+    NSString *diskDir = [tmpRoot stringByAppendingPathComponent:@"DiskCache"];
+    NSString *tracePath = [tmpRoot stringByAppendingPathComponent:@"v20_obs.log"];
+    assert([fm createDirectoryAtPath:depsDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:diskDir withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    if (!gTraceQueue) {
+        gTraceQueue = dispatch_queue_create("com.amproj.audit.trace", DISPATCH_QUEUE_SERIAL);
+    }
+    gTraceLogPath = tracePath;
+    gAuditProjectLibraryDirOverride = libDir;
+    gAuditDiskCacheDirOverride = diskDir;
+    gAuditRendererIdentityOverride = @"v20-pool-renderer";
+    gAuditCloudEffectsStateProviderSet = YES;
+    gAuditCloudEffectsStateProvider = ^NSDictionary<NSString *, id> * _Nullable {
+        return @{@"protocol_version": @2, @"catalog_revision": @1, @"release_id": @"r-v20-pool", @"plugins": @[]};
+    };
+
+    atomic_store(&gAppInForeground, true);
+    atomic_store(&gEditorActive, true);
+    atomic_store(&gExportActive, false);
+    atomic_store(&gInteracting, false);
+    atomic_store(&gEditingParameter, false);
+    gLastExplicitEditAt = 0;
+
+    gClsProjectEditVC = _TtC12AlightMotion13ProjectEditVC.class;
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewWillAppear:),
+                         (IMP)hooked_ProjectEditVC_viewWillAppear, (IMP *)&orig_ProjectEditVC_viewWillAppear);
+    AMEditorPerfSafeHook(gClsProjectEditVC, @selector(viewDidDisappear:),
+                         (IMP)hooked_ProjectEditVC_viewDidDisappear, (IMP *)&orig_ProjectEditVC_viewDidDisappear);
+    AMEditorPerfSafeHook(AVPlayerLayer.class, @selector(setPlayer:),
+                         (IMP)hooked_AVPlayerLayer_setPlayer, (IMP *)&orig_AVPlayerLayer_setPlayer);
+
+    // Create 5 distinct projects A..E
+    NSArray<NSString *> *names = @[@"A", @"B", @"C", @"D", @"E"];
+    NSMutableArray<NSString *> *clipPaths = [NSMutableArray array];
+    NSMutableArray<NSString *> *fpsFound = [NSMutableArray array];
+    for (int i = 0; i < 5; i++) {
+        NSString *clip = [depsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"pool_clip_%@.mp4", names[i]]];
+        assert([[NSString stringWithFormat:@"MEDIA_%@", names[i]] writeToFile:clip atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        [clipPaths addObject:clip];
+        NSString *xml = [NSString stringWithFormat:
+            @"<?xml version='1.0' encoding='UTF-8' ?>\n"
+             "<scene title=\"Pool%@\" width=\"1440\" height=\"1080\" fps=\"30\" totalTime=\"%d\">\n"
+             "  <media uri=\"am-internal:///pool_clip_%@.mp4\" type=\"video/mp4\"/>\n"
+             "</scene>\n", names[i], 10000 + i * 1000, names[i]];
+        assert([xml writeToFile:[libDir stringByAppendingPathComponent:[NSString stringWithFormat:@"pool_%@.xml", names[i]]]
+                     atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    }
+
+    NSMutableArray *navKeepers = [NSMutableArray array];
+    NSString *(^runProjectSession)(int, BOOL, NSUInteger *) = ^NSString *(int idx, BOOL seed, NSUInteger *restoredOut) {
+        UINavigationController *navObj = [[UINavigationController alloc] init];
+        [navKeepers addObject:navObj];
+        _TtC12AlightMotion13ProjectEditVC *vc = [[_TtC12AlightMotion13ProjectEditVC alloc] init];
+        navObj.viewControllers = @[vc];
+        vc.navigationController = navObj;
+        _TtC12AlightMotion18ProjectPreviewView *pv = [[_TtC12AlightMotion18ProjectPreviewView alloc] initWithFrame:CGRectMake(0, 0, 390, 400)];
+        [vc.view addSubview:pv];
+        AVAsset *a = [[AVAsset alloc] init];
+        a.mockDuration = CMTimeMakeWithSeconds(10.0 + (double)idx, 600);
+        AVAssetTrackSegment *seg = [[AVAssetTrackSegment alloc] init];
+        seg.empty = NO; seg.sourceURL = [NSURL fileURLWithPath:clipPaths[idx]]; seg.sourceTrackID = 1;
+        AVAssetTrack *tr = [[AVAssetTrack alloc] init];
+        tr.trackID = 1; tr.mediaType = @"vide"; tr.segments = @[seg];
+        a.tracks = @[tr];
+        AuditMockPlayerItem *it = [[AuditMockPlayerItem alloc] initWithAsset:a];
+        AVMutableVideoComposition *c = [AVMutableVideoComposition videoComposition];
+        c.renderSize = CGSizeMake(1440, 1080);
+        c.frameDuration = CMTimeMake(1, 30);
+        c.instructions = @[[[_TtC12AlightMotion17AMCompInstruction alloc] init]];
+        it.mockComp = c;
+        AuditMockPlayer *p = [[AuditMockPlayer alloc] init];
+        p.mockItem = it;
+        [pv.playerLayer setPlayer:p];
+        [vc viewWillAppear:NO];
+        drainMainRunLoop(0.03);
+        dispatch_sync(gDiskCacheQueue, ^{});
+        NSString *fpNow = gActiveProjectFingerprint;
+        assert(fpNow.length == 64);
+        if (restoredOut) *restoredOut = gFrameCache.count;
+        if (seed) {
+            os_unfair_lock_lock(&gCacheLock);
+            uint64_t sid = gProjectSessionID, gen = gCacheGenerationLocked, tok = gPreRenderCancelTokenLocked;
+            os_unfair_lock_unlock(&gCacheLock);
+            uint64_t fg = atomic_load(&gAppForegroundEpoch);
+            for (int f = 0; f < 6; f++) {
+                assert(AMEditorPerfTryCommitFrameEntry(makeDummyFrame(f + idx * 10, gen), sid, gen, tok, fg, YES, kAMCacheMaxBytesNormal));
+            }
+        }
+        vc.navigationController = nil;
+        vc.isMovingFromParentViewController = YES;
+        [vc viewDidDisappear:NO];
+        dispatch_sync(gDiskCacheQueue, ^{});
+        return fpNow;
+    };
+
+    // 1) Save projects A, B, C, D -> all 4 coexist in snap_<fp16>.bin (no single-slot overwrite!)
+    for (int i = 0; i < 4; i++) {
+        NSUInteger restored = 0;
+        NSString *fp = runProjectSession(i, YES, &restored);
+        assert(restored == 0);
+        [fpsFound addObject:fp];
+        usleep(15000);
+    }
+    for (int i = 0; i < 4; i++) {
+        assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[i])]);
+    }
+    assert(![fm fileExistsAtPath:AMEditorPerfLegacyDiskSnapshotV2Path()]);
+
+    // 2) Drop RAM parked -> read Project A directly (verifies utimes bumps LRU mtime even without re-write!) & re-enter Project A -> restores 6 frames from snap_<fpA16>.bin!
+    struct stat stBeforeA, stAfterReadA;
+    NSString *snapAPath = AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[0]);
+    assert(stat(snapAPath.fileSystemRepresentation, &stBeforeA) == 0);
+    usleep(15000);
+    AMParkedFrameSnapshot *readOnlyA = AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(fpsFound[0]);
+    assert(readOnlyA != nil && readOnlyA.frames.count == 6);
+    assert(stat(snapAPath.fileSystemRepresentation, &stAfterReadA) == 0);
+    assert((stAfterReadA.st_mtimespec.tv_sec > stBeforeA.st_mtimespec.tv_sec) ||
+           (stAfterReadA.st_mtimespec.tv_sec == stBeforeA.st_mtimespec.tv_sec &&
+            stAfterReadA.st_mtimespec.tv_nsec >= stBeforeA.st_mtimespec.tv_nsec));
+
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    NSUInteger restoredA = 0;
+    runProjectSession(0, NO, &restoredA);
+    assert(restoredA == 6);
+    usleep(15000);
+
+    // 3) Save 5th project E -> bounded pool keeps <=4 projects: A (recently used) & E survive, oldest unused B is LRU evicted!
+    NSUInteger restoredE = 0;
+    NSString *fpE = runProjectSession(4, YES, &restoredE);
+    assert(restoredE == 0);
+    [fpsFound addObject:fpE];
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[0])]); // A survived
+    assert(![fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[1])]); // B evicted by LRU
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[2])]); // C survived
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[3])]); // D survived
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[4])]); // E survived
+
+    // 4) Targeted discard for Project C ONLY removes snap_<fpC16>.bin without touching A/D/E
+    AMEditorPerfDiscardAllPersistentSnapshotsForProject(fpsFound[2], nil);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    assert(![fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[2])]);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[0])]);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[3])]);
+    assert([fm fileExistsAtPath:AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[4])]);
+
+    // 5) Legacy snapshot_v2.bin compatibility read + cleanup on new-format write
+    NSString *pathA = AMEditorPerfDiskSnapshotPathForFingerprint(fpsFound[0]);
+    NSString *legacyV2 = AMEditorPerfLegacyDiskSnapshotV2Path();
+    assert([fm moveItemAtPath:pathA toPath:legacyV2 error:nil]);
+    assert(![fm fileExistsAtPath:pathA] && [fm fileExistsAtPath:legacyV2]);
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    NSUInteger restoredLegacyA = 0;
+    runProjectSession(0, NO, &restoredLegacyA);
+    assert(restoredLegacyA == 6);
+    assert([fm fileExistsAtPath:pathA]);       // migrated to snap_<fpA16>.bin
+    assert(![fm fileExistsAtPath:legacyV2]);   // legacy single-slot cleaned up
+
+    // 6) Total disk cap (<=220MB) prune check using sparse 90MB snap files
+    NSString *capDir = [tmpRoot stringByAppendingPathComponent:@"CapTest"];
+    assert([fm createDirectoryAtPath:capDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSArray<NSString *> *bigNames = @[@"snap_0000000000000001.bin", @"snap_0000000000000002.bin", @"snap_0000000000000003.bin"];
+    for (NSString *bn in bigNames) {
+        NSString *bp = [capDir stringByAppendingPathComponent:bn];
+        assert([fm createFileAtPath:bp contents:[NSData data] attributes:nil]);
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:bp];
+        assert(fh != nil);
+        [fh truncateFileAtOffset:90ULL * 1024ULL * 1024ULL];
+        [fh closeFile];
+        usleep(15000);
+    }
+    AMEditorPerfPruneDiskSnapshotPool(capDir, @"snap_0000000000000003.bin");
+    assert(![fm fileExistsAtPath:[capDir stringByAppendingPathComponent:@"snap_0000000000000001.bin"]]); // oldest evicted (3*90=270MB > 220MB)
+    assert([fm fileExistsAtPath:[capDir stringByAppendingPathComponent:@"snap_0000000000000002.bin"]]);
+    assert([fm fileExistsAtPath:[capDir stringByAppendingPathComponent:@"snap_0000000000000003.bin"]]);
+
+    // 7) Global discard (nil fp) purges all snap_*.bin files in pool
+    AMEditorPerfDiscardAllPersistentSnapshotsForProject(nil, nil);
+    dispatch_sync(gDiskCacheQueue, ^{});
+    NSArray<NSString *> *afterGlobal = [fm contentsOfDirectoryAtPath:diskDir error:nil];
+    for (NSString *n in afterGlobal) {
+        assert(![n hasPrefix:@"snap_"]);
+    }
+
+    // 8) Observability A: Metal (compAddr, qAddr) pair deduplication (distinguishes shared queue across 2 compositors!)
+    AMEditorPerfClearAuditMetalQueueOverride();
+    AuditMockMTLCommandQueue *sharedQ = [[AuditMockMTLCommandQueue alloc] init];
+    AuditMockMTLCommandQueue *secondQ = [[AuditMockMTLCommandQueue alloc] init];
+    _TtC12AlightMotion17AMCompositorMetal *impl1 = [[_TtC12AlightMotion17AMCompositorMetal alloc] init];
+    impl1->device = sharedQ.device; impl1->commandQueue = sharedQ;
+    AuditDualMetalAMCompositor *comp1 = [[AuditDualMetalAMCompositor alloc] init];
+    comp1->compImpl = impl1;
+
+    _TtC12AlightMotion17AMCompositorMetal *impl2 = [[_TtC12AlightMotion17AMCompositorMetal alloc] init];
+    impl2->device = sharedQ.device; impl2->commandQueue = sharedQ;
+    AuditDualMetalAMCompositor *comp2 = [[AuditDualMetalAMCompositor alloc] init];
+    comp2->compImpl = impl2;
+
+    _TtC12AlightMotion17AMCompositorMetal *impl3 = [[_TtC12AlightMotion17AMCompositorMetal alloc] init];
+    impl3->device = secondQ.device; impl3->commandQueue = secondQ;
+    AuditDualMetalAMCompositor *comp3 = [[AuditDualMetalAMCompositor alloc] init];
+    comp3->compImpl = impl3;
+
+    AMEditorPerfProbeCompositorMetalQueue(comp1);
+    AMEditorPerfProbeCompositorMetalQueue(comp1); // duplicate pair -> ignored
+    AMEditorPerfProbeCompositorMetalQueue(comp2); // different comp sharing sharedQ -> logged with qIdx=1 bindIdx=2!
+    AMEditorPerfProbeCompositorMetalQueue(comp3); // distinct queue -> logged with qIdx=2 bindIdx=3!
+    assert(gMetalLoggedQueueCount == 2);
+    assert(gMetalLoggedBindingCount == 3);
+
+    // 9) Observability B: cacheBar.draw dynamic logging (first draw, first >=15, delta >=40, capped at 8/session)
+    atomic_store(&gSessionCacheBarDrawLogged, false);
+    atomic_store(&gSessionCacheBarDrawLogCount, 0);
+    atomic_store(&gSessionCacheBarLastLoggedTotal, -1);
+    atomic_store(&gSessionCacheBarReached15Logged, false);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bmpCtx = CGBitmapContextCreate(NULL, 32, 4, 8, 32 * 4, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    assert(bmpCtx != NULL);
+    gAuditGraphicsContext = bmpCtx;
+
+    AMTimelineCacheBarView *bar = [[AMTimelineCacheBarView alloc] initWithFrame:CGRectMake(0, 0, 300, 4)];
+    bar.durationSeconds = 20.0;
+    bar.fps = 30.0;
+    NSArray<NSNumber *> *(^makeFrameList)(NSUInteger) = ^NSArray<NSNumber *> *(NSUInteger cnt) {
+        NSMutableArray<NSNumber *> *arr = [NSMutableArray arrayWithCapacity:cnt];
+        for (NSUInteger i = 0; i < cnt; i++) [arr addObject:@(i)];
+        return arr;
+    };
+    bar.cachedFrames = makeFrameList(1);   [bar drawRect:bar.bounds]; assert(atomic_load(&gSessionCacheBarDrawLogCount) == 1);
+    bar.cachedFrames = makeFrameList(10);  [bar drawRect:bar.bounds]; assert(atomic_load(&gSessionCacheBarDrawLogCount) == 1);
+    bar.cachedFrames = makeFrameList(15);  [bar drawRect:bar.bounds]; assert(atomic_load(&gSessionCacheBarDrawLogCount) == 2);
+    bar.cachedFrames = makeFrameList(40);  [bar drawRect:bar.bounds]; assert(atomic_load(&gSessionCacheBarDrawLogCount) == 2);
+    bar.cachedFrames = makeFrameList(55);  [bar drawRect:bar.bounds]; assert(atomic_load(&gSessionCacheBarDrawLogCount) == 3);
+    for (NSUInteger c = 100; c <= 550; c += 45) {
+        bar.cachedFrames = makeFrameList(c);
+        [bar drawRect:bar.bounds];
+    }
+    assert(atomic_load(&gSessionCacheBarDrawLogCount) == 8); // strictly capped at 8 per session
+
+    gAuditGraphicsContext = NULL;
+    CGContextRelease(bmpCtx);
+
+    dispatch_sync(gTraceQueue, ^{});
+    NSString *obsLog = [NSString stringWithContentsOfFile:tracePath encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    assert([obsLog containsString:@"qIdx=1 bindIdx=1"]);
+    assert([obsLog containsString:@"qIdx=1 bindIdx=2"]);
+    assert([obsLog containsString:@"qIdx=2 bindIdx=3"]);
+    assert([obsLog containsString:@"ev=cacheBar.draw"]);
+    assert([obsLog containsString:@"hq=15 drf=0 n=2"]);
+    assert([obsLog containsString:@"hq=55 drf=0 n=3"]);
+    assert([obsLog containsString:@"n=8"]);
+
+    gTraceLogPath = nil;
+    AMEditorPerfSetAuditMetalQueueOverride(nil, NO);
+    gAuditProjectLibraryDirOverride = nil;
+    gAuditDiskCacheDirOverride = nil;
+    gAuditRendererIdentityOverride = nil;
+    gAuditCloudEffectsStateProviderSet = NO;
+    gAuditCloudEffectsStateProvider = nil;
+    os_unfair_lock_lock(&gCacheLock);
+    gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS [V20-MULTI-PROJECT-DISK-POOL-AND-OBSERVABILITY]: Bounded 4-project/220MB LRU snap_<fp16>.bin pool, legacy migration, (comp,q) Metal dedup & dynamic cacheBar.draw verified\n");
+}
+
 int main(void) {
     @autoreleasepool {
         gFrameCache = [NSMutableDictionary dictionary];
@@ -6834,7 +7649,11 @@ int main(void) {
         test_v19_dual_compositor_dual_metal_queue_isolation_and_fail_closed(); fflush(stdout);
         test_v19_blank_track_placeholder_and_prerender_head_protection(); fflush(stdout);
         test_v19_preview_non_edit_gesture_and_scoped_setcomp_preservation(); fflush(stdout);
-        printf("ALL 35 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
+        test_v20_play_adapt_upfront_single_step_and_midplay_cache_guard(); fflush(stdout);
+        test_v20_disk_restore_prerender_yield_and_high_mem_48mb_cap(); fflush(stdout);
+        test_v20_park_head_anchor_priority_under_80mb_cap(); fflush(stdout);
+        test_v20_multi_project_disk_pool_lru_and_observability(); fflush(stdout);
+        printf("ALL 39 EDITOR PERFORMANCE AUDIT BEHAVIOR TESTS PASSED!\n"); fflush(stdout);
     }
     return 0;
 }

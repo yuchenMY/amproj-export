@@ -201,7 +201,7 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfReadSnapshotFromDiskMatchingFingerprint",
             "AMFC0002",
             "AMFCEND2",
-            "AMEditorPerformance v19 installed (Build 865)",
+            "AMEditorPerformance v20 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
         # Ensure AVURLAsset safe-hook never touches AVAsset base class
@@ -289,6 +289,35 @@ class EditorPerformanceContractTests(unittest.TestCase):
         # Codex P2: viewport aspect tie-breaker MUST NOT exist in FP resolver!
         self.assertNotIn("aspectFiltered", PERF_SRC)
         self.assertNotIn("targetAspect", PERF_SRC)
+
+    def test_v20_play_adapt_disk_pool_restore_guard_and_observability_guards(self):
+        for token in (
+            "AMEditorPerfForwardCacheHitRatio",
+            "kAMPlayAdaptForwardWindowFrames",
+            "gActiveProjectEffectCount",
+            "gLastLiveRenderCostMS",
+            "gRecentRenderRingAt",
+            "gDiskRestoreInFlight",
+            "AMEditorPerfBeginDiskRestoreInFlight",
+            "AMEditorPerfEndDiskRestoreInFlight",
+            "gPreRenderDeferredForDiskRestore",
+            "kAMRestoreTightMemThreshold",
+            "kAMRestoreTightMaxBytes",
+            "reason=disk_restore",
+            "stopReason = @\"disk_restore\"",
+            "AMEditorPerfDiskSnapshotPathForFingerprint",
+            "AMEditorPerfPruneDiskSnapshotPool",
+            "kAMDiskSnapshotPoolMaxProjects",
+            "kAMDiskSnapshotPoolMaxTotalBytes",
+            "snap_%@.bin",
+            "AMMetalLoggedBindingPair",
+            "gMetalLoggedBindings",
+            "bindIdx=%lu",
+            "kAMCacheBarMaxDrawLogsPerSession",
+            "gSessionCacheBarDrawLogCount",
+            "AMEditorPerformance v20 installed (Build 865)",
+        ):
+            self.assertIn(token, PERF_SRC)
 
     def test_makefile_links_editor_performance(self):
         self.assertIn("AMEditorPerformance.m", MAKEFILE)
