@@ -7369,15 +7369,18 @@ static void test_v20_multi_project_disk_pool_lru_and_observability(void) {
     NSMutableArray<NSString *> *fpsFound = [NSMutableArray array];
     for (int i = 0; i < 5; i++) {
         NSString *clip = [depsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"pool_clip_%@.mp4", names[i]]];
-        assert([[NSString stringWithFormat:@"MEDIA_%@", names[i]] writeToFile:clip atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        NSString *mediaBody = [NSString stringWithFormat:@"MEDIA_%@", names[i]];
+        BOOL clipWrote = [mediaBody writeToFile:clip atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        assert(clipWrote);
         [clipPaths addObject:clip];
         NSString *xml = [NSString stringWithFormat:
             @"<?xml version='1.0' encoding='UTF-8' ?>\n"
              "<scene title=\"Pool%@\" width=\"1440\" height=\"1080\" fps=\"30\" totalTime=\"%d\">\n"
              "  <media uri=\"am-internal:///pool_clip_%@.mp4\" type=\"video/mp4\"/>\n"
              "</scene>\n", names[i], 10000 + i * 1000, names[i]];
-        assert([xml writeToFile:[libDir stringByAppendingPathComponent:[NSString stringWithFormat:@"pool_%@.xml", names[i]]]
-                     atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        NSString *xmlFile = [libDir stringByAppendingPathComponent:[NSString stringWithFormat:@"pool_%@.xml", names[i]]];
+        BOOL xmlWrote = [xml writeToFile:xmlFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        assert(xmlWrote);
     }
 
     NSMutableArray *navKeepers = [NSMutableArray array];
