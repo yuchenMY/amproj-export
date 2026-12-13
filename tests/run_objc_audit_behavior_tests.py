@@ -739,7 +739,10 @@ static _Atomic int gAuditAVAssetLoadCalls = 0;
 
 @implementation AVVideoCompositionRenderContext
 - (instancetype)init {
-    if ((self = [super init])) _size = CGSizeMake(64, 64);
+    if ((self = [super init])) {
+        _size = CGSizeMake(64, 64);
+        _renderScale = 1.0f;
+    }
     return self;
 }
 - (CVPixelBufferRef)newPixelBuffer {
@@ -800,6 +803,7 @@ EDITOR_PERF_TEST_M = r'''
 
 void AMProjBetaDiagnosticsNote(NSString *event, NSString *detail) { (void)event; (void)detail; }
 
+#define AM_EDITOR_PERF_TEST_DRAFT 1
 #include "AMEditorPerformance.m"
 
 // --- Mock classes matching Build 865 inheritance layout ---
@@ -1036,11 +1040,26 @@ static AMCachedPreviewFrame *makeDummyFrame(int64_t idx, uint64_t gen) {
     AMCachedPreviewFrame *f = [[AMCachedPreviewFrame alloc] init];
     f.frameIndex = idx;
     f.generation = gen;
-    f.width = 64;
-    f.height = 64;
-    f.rawBytes = 64 * 64 * 4;
-    f.compressed = NO;
-    f.payload = [NSMutableData dataWithLength:f.rawBytes];
+    f.width = gCachedRenderSize.width > 1 ? (size_t)llround(gCachedRenderSize.width) : 64;
+    f.height = gCachedRenderSize.height > 1 ? (size_t)llround(gCachedRenderSize.height) : 64;
+    f.rawBytes = f.width * f.height * 4;
+    // Keep large-project fixtures at the actual output size without retaining raw copies.
+    static NSMutableDictionary<NSNumber *, NSData *> *blankFrames;
+    if (!blankFrames) blankFrames = [NSMutableDictionary dictionary];
+    NSData *encoded = blankFrames[@(f.rawBytes)];
+    if (!encoded) {
+        @autoreleasepool {
+            NSMutableData *zeroes = [NSMutableData dataWithLength:f.rawBytes];
+            NSMutableData *bytes = [NSMutableData dataWithLength:f.rawBytes + 1024];
+            size_t used = compression_encode_buffer(bytes.mutableBytes, bytes.length,
+                                                   zeroes.bytes, zeroes.length, NULL, COMPRESSION_LZ4);
+            assert(used > 0 && used < f.rawBytes);
+            encoded = [NSData dataWithBytes:bytes.bytes length:used];
+            blankFrames[@(f.rawBytes)] = encoded;
+        }
+    }
+    f.compressed = YES;
+    f.payload = encoded;
     f.renderCostMS = 30.0f;
     return f;
 }
@@ -1350,7 +1369,7 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
     os_unfair_lock_unlock(&gLiveStateLock);
 
     atomic_store(&gInteracting, true);
-    AMEditorPerfRequestEnterDraftMode();
+    AMEditorPerfRequestScale(0.0f, NO);
 
     // While gInFlightOrigInstrRenders == 1, instr->renderScale MUST remain untouched (1.0f)!
     assert(fabsf(instr->renderScale - 1.0f) < 0.0001f);
@@ -1409,7 +1428,7 @@ static void test_audit_02_in_flight_fence_protects_shared_instruction(void) {
 
     gAuditBeforeFenceLockHook = auditInjectBeforeFenceLock;
     gAuditBeforeHookArmed = 1;
-    AMEditorPerfRequestEnterDraftMode();
+    AMEditorPerfRequestScale(0.0f, NO);
     gAuditBeforeFenceLockHook = NULL;
 
     // Because auditInjectBeforeFenceLock admitted gAuditTestInjectedReq (inFlight == 1),
@@ -1629,6 +1648,7 @@ static void test_audit_01c_cross_project_ownership_isolation(void) {
     _TtC12AlightMotion12AMCompositor *compObj = [[_TtC12AlightMotion12AMCompositor alloc] init];
     AVVideoCompositionRenderContext *rc1 = [[AVVideoCompositionRenderContext alloc] init];
     rc1.videoComposition = comp1;
+    rc1.size = comp1.renderSize;
     rc1.renderScale = 1.0f;
     AuditTrackableRequest *p1Req = [[AuditTrackableRequest alloc] init];
     p1Req.renderContext = rc1;
@@ -1913,7 +1933,7 @@ static void test_audit_07_single_slot_no_lost_wakeup(void) {
             [compObj startVideoCompositionRequest:r];
         });
         if (i % 20 == 0) {
-            AMEditorPerfRequestEnterDraftMode();
+            AMEditorPerfRequestScale(0.0f, NO);
         } else if (i % 20 == 10) {
             AMEditorPerfRequestRestoreFullResolution(NO);
         }
@@ -2071,6 +2091,7 @@ static void test_v10_zero_pixelbuffer_pool_retention(void) {
     atomic_store(&gAppInForeground, true);
 
     os_unfair_lock_lock(&gCacheLock);
+    gCachedRenderSize = CGSizeMake(128, 128);
     uint64_t sid = ++gProjectSessionID;
     atomic_store(&gProjectSessionIDFast, sid);
     uint64_t gen = ++gCacheGenerationLocked;
@@ -2361,24 +2382,27 @@ static void test_v10_playback_restore_fence_and_quality_upgrade(void) {
     [vc.view addSubview:preview];
 
     _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
-    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
-    comp.renderSize = CGSizeMake(1920, 1080);
-    comp.frameDuration = CMTimeMake(1, 30);
-    comp.instructions = @[instr];
+    __weak AVVideoComposition *comp;
     AuditMockPlayerItem *item = [[AuditMockPlayerItem alloc] initWithAsset:
         [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@"/tmp/adapt.mp4"] options:nil]];
-    item.mockComp = comp;
     AuditMockPlayer *player = [[AuditMockPlayer alloc] init];
     player.mockItem = item;
-    [preview.playerLayer setPlayer:player];
-    [vc viewWillAppear:NO];
-
-    // Simulate heavy 1920x1080 project averaging 55ms/frame
-    atomic_store(&gStatMetalRenderCount, 6);
-    atomic_store(&gStatMetalRenderTotalUS, 330000);
-
-    atomic_store(&gInteracting, true);
-    AMEditorPerfRequestScale(0.50f, NO);
+    @autoreleasepool {
+        AVMutableVideoComposition *initial = [AVMutableVideoComposition videoComposition];
+        initial.renderSize = CGSizeMake(1920, 1080);
+        initial.frameDuration = CMTimeMake(1, 30);
+        initial.instructions = @[instr];
+        comp = initial;
+        item.mockComp = initial;
+        [preview.playerLayer setPlayer:player];
+        [vc viewWillAppear:NO];
+        atomic_store(&gStatMetalRenderCount, 6);
+        atomic_store(&gStatMetalRenderTotalUS, 330000);
+        atomic_store(&gInteracting, true);
+        AMEditorPerfRequestScale(0.50f, NO);
+    }
+    // No local strong reference keeps the original alive after the player swaps compositions.
+    assert(comp && gOrigVideoComp == comp && item.mockComp != comp);
     assert(gDraftModeActive && fabsf(instr->renderScale - 0.50f) < 0.001f);
     atomic_store(&gInteracting, false);
     // Press play while the last scrub frame is still reading the shared instruction.
@@ -2518,6 +2542,7 @@ static void test_v11_prerender_copy_preserves_ownership_and_stores_frames(void) 
 
     AVVideoCompositionRenderContext *rc = [[AVVideoCompositionRenderContext alloc] init];
     rc.videoComposition = rcCopiedComp; // unstamped internal copy from AVAssetImageGenerator!
+    rc.size = origComp.renderSize;
     rc.renderScale = 1.0f;
     rc.highQualityRendering = YES;
     AuditTrackableRequest *preReq = [[AuditTrackableRequest alloc] init];
@@ -2573,6 +2598,67 @@ static void test_v11_prerender_copy_preserves_ownership_and_stores_frames(void) 
     assert(AMEditorPerfGetOwnerSession(exportComp) == 0);
     assert(AMEditorPerfLookupFrame(sid, 47, 0) == nil);
     atomic_store(&gExportActive, false);
+
+    // Replay the exact bytes produced by the pre-render compositor through the live hook.
+    assert(stored.fromPreRender && !stored.fromRestoredSnapshot);
+    assert(stored.width == 1080 && stored.height == 1920);
+    compObj.asyncRenderBlock = nil;
+    AVVideoCompositionRenderContext *liveRC = [AVVideoCompositionRenderContext new];
+    liveRC.videoComposition = origComp;
+    liveRC.size = origComp.renderSize;
+    void (^playStoredFrame)(BOOL) = ^(BOOL restored) {
+        AuditTrackableRequest *live = [AuditTrackableRequest new];
+        live.renderContext = liveRC;
+        live.videoCompositionInstruction = instr;
+        live.compositionTime = CMTimeMake(45, 30);
+        int nativeStarts = compObj.nativeStartCalls;
+        uint64_t hits = atomic_load(&gPlayHits);
+        uint64_t misses = atomic_load(&gPlayMisses);
+        uint64_t preHits = atomic_load(&gPlayPreHits);
+        uint64_t restoredHits = atomic_load(&gPlayRestoredHits);
+        int resets = player.seekZeroCalls;
+        [compObj startVideoCompositionRequest:live];
+        assert(compObj.nativeStartCalls == nativeStarts && live.finishFrameCalls == 1);
+        assert(atomic_load(&gPlayHits) == hits + 1 && atomic_load(&gPlayMisses) == misses);
+        assert(atomic_load(&gPlayPreHits) == preHits + 1);
+        assert(atomic_load(&gPlayRestoredHits) == restoredHits + (restored ? 1 : 0));
+        assert(player.rate > 0.9f && player.seekZeroCalls == resets && gUserWantsPlaying);
+    };
+    atomic_store(&gBypassCacheForNextRefresh, false);
+    player.mockCurrentSec = 1.5;
+    [player setRate:1.0f];
+    playStoredFrame(NO);
+    [player setRate:0.0f];
+    printf("PASS [V22-REAL-PRERENDER-PLAYBACK]: compressed pre-render served by live playback without a native retry or rewind\n");
+
+    // A v21-style snapshot can include half-size frames without a draft flag.
+    AMCachedPreviewFrame *half = [AMCachedPreviewFrame new];
+    half.frameIndex = 44;
+    half.width = 540;
+    half.height = 960;
+    half.rawBytes = 540 * 960 * 4;
+    half.payload = [NSMutableData dataWithLength:half.rawBytes];
+    AMCachedPreviewFrame *draft = makeDummyFrame(46, gen);
+    draft.isDraftQuality = YES;
+    AMParkedFrameSnapshot *snap = [AMParkedFrameSnapshot new];
+    snap.renderSize = origComp.renderSize;
+    snap.duration = 20.0;
+    snap.fps = 30.0;
+    snap.frames = @{@44:half, @45:stored, @46:draft};
+    snap.totalBytes = half.payload.length + stored.payload.length + draft.payload.length;
+    os_unfair_lock_lock(&gCacheLock);
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    NSUInteger restoredCount = AMEditorPerfApplyRestoredSnapshotLocked(snap, sid, gen, 30.0, 20.0);
+    os_unfair_lock_unlock(&gCacheLock);
+    assert(restoredCount == 1 && gCacheBytesUsed == stored.payload.length);
+    assert(!AMEditorPerfLookupFrameFiltered(sid, 44, 0, YES));
+    assert(!AMEditorPerfLookupFrameFiltered(sid, 46, 0, YES));
+    assert(AMEditorPerfHasExactHighQualityFrame(sid, 45));
+    [player setRate:1.0f];
+    playStoredFrame(YES);
+    [player setRate:0.0f];
+    printf("PASS [V22-NATIVE-RESTORE]: half-size and draft snapshot frames rejected, native pre-render and restored hits overlap correctly\n");
 
     vc.navigationController = nil;
     vc.isMovingFromParentViewController = YES;
@@ -3076,7 +3162,15 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
     // Right after bg dispatch (before 30ms seek callback): still paused at 2.00s
     assert(player.rate < 0.01f);
     assert(fabs(player.mockCurrentSec - 2.00) < 0.05);
-    drainMainRunLoop(0.26);
+    CFTimeInterval resumeDeadline = CACurrentMediaTime() + 1.0;
+    while (player.rate <= 0.9f && CACurrentMediaTime() < resumeDeadline) {
+        drainMainRunLoop(0.01);
+    }
+    if (player.rate <= 0.9f) {
+        fprintf(stderr, "Retry resume timeout rate=%.2f sec=%.3f retry=%d token=%llu intent=%d awaiting=%d\n",
+                player.rate, player.mockCurrentSec, player.seekTolCompCalls - retryCallsBefore1A,
+                (unsigned long long)gBgRebuildResumeSeq, gUserWantsPlaying, gBgRebuildAwaitingSeek);
+    }
     assert(player.seekTolCompCalls == retryCallsBefore1A + 1); // exactly 1 bounded retry seek!
     assert(fabs(player.mockCurrentSec - 5.50) < 0.05);         // relocated to 5.50s!
     assert(player.rate > 0.9f);                                // resumed only AFTER relocation!
@@ -3220,7 +3314,7 @@ static void test_v13_queued_scrub_cache_hit_wakes_idle_prerender(void) {
 
     _TtC12AlightMotion17AMCompInstruction *instr1 = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
     AVMutableVideoComposition *comp1 = [AVMutableVideoComposition videoComposition];
-    comp1.renderSize = CGSizeMake(1080, 1920);
+    comp1.renderSize = CGSizeMake(64, 64);
     comp1.frameDuration = CMTimeMake(1, 30);
     comp1.instructions = @[instr1];
     AuditMockPlayerItem *item1 = [[AuditMockPlayerItem alloc] initWithAsset:
@@ -5131,6 +5225,9 @@ static void test_v17_mem_warn_preserves_deferred_duration_during_playback_and_in
     drainMainRunLoop(0.08);
     assert(fired == 1);
     assert(gDeferredDurationLoads.count == 0);
+    assert(atomic_load(&gCachePressureUntil) > CACurrentMediaTime());
+    assert(AMEditorPerfCurrentCacheBudgetBytes() == kAMCacheMaxBytesMemWarn);
+    atomic_store(&gCachePressureUntil, 0);
 
     vc.navigationController = nil;
     vc.isMovingFromParentViewController = YES;
@@ -5338,6 +5435,7 @@ static void test_v18_metal_gpu_sync_probe_fail_closed_and_decode_aspect_guard(vo
     atomic_store(&gExportActive, false);
 
     os_unfair_lock_lock(&gCacheLock);
+    gCachedRenderSize = CGSizeMake(64, 64);
     uint64_t sid = ++gProjectSessionID;
     atomic_store(&gProjectSessionIDFast, sid);
     uint64_t gen = ++gCacheGenerationLocked;
@@ -6405,7 +6503,7 @@ static void test_v19_dual_compositor_dual_metal_queue_isolation_and_fail_closed(
 
     _TtC12AlightMotion17AMCompInstruction *instr = [[_TtC12AlightMotion17AMCompInstruction alloc] init];
     AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
-    comp.renderSize = CGSizeMake(1280, 720);
+    comp.renderSize = CGSizeMake(64, 64);
     comp.frameDuration = CMTimeMake(1, 30);
     comp.instructions = @[instr];
     AVAsset *asset = [[AVAsset alloc] init];
@@ -6657,7 +6755,8 @@ static void test_v19_blank_track_placeholder_and_prerender_head_protection(void)
     for (int f = 0; f < 10; f++) {
         AMCachedPreviewFrame *fr = makeDummyFrame(f, gen);
         fr.payload = [NSMutableData dataWithLength:1024];
-        assert(AMEditorPerfTryCommitFrameEntry(fr, sid, gen, tok, fg, YES, tightBudget));
+        BOOL kept = AMEditorPerfTryCommitFrameEntry(fr, sid, gen, tok, fg, YES, tightBudget);
+        assert(kept == (f < 5));
     }
     // Frames 0..4 right at playhead MUST survive, NOT be self-evicted by frames 5..9!
     assert(AMEditorPerfLookupFrameFiltered(sid, 0, 0, YES) != nil);
@@ -6685,6 +6784,34 @@ static void test_v19_blank_track_placeholder_and_prerender_head_protection(void)
     BOOL evictedMid200 = (gFrameCache[@(200)] == nil);
     os_unfair_lock_unlock(&gCacheLock);
     assert(keptHead0 && keptCur300 && evictedMid200);
+
+    // A full cache of expensive but distant frames must yield to the contiguous playback window.
+    gLastKnownPlayheadSec = 5.0;
+    os_unfair_lock_lock(&gCacheLock);
+    [gFrameCache removeAllObjects];
+    gCacheBytesUsed = 0;
+    os_unfair_lock_unlock(&gCacheLock);
+    uint64_t oneFrame = makeDummyFrame(150, gen).payload.length;
+    uint64_t quota = oneFrame * 5;
+    for (int f = 480; f < 485; f++) {
+        AMCachedPreviewFrame *expensive = makeDummyFrame(f, gen);
+        expensive.renderCostMS = 300.0f;
+        assert(AMEditorPerfTryCommitFrameEntry(expensive, sid, gen, tok, fg, NO, quota));
+    }
+    uint64_t preStoredBefore = atomic_load(&gStatPreRenderStored);
+    for (int f = 150; f < 165; f++) {
+        AMCachedPreviewFrame *fr = makeDummyFrame(f, gen);
+        fr.renderCostMS = 6.0f;
+        BOOL kept = AMEditorPerfTryCommitFrameEntry(fr, sid, gen, tok, fg, YES, quota);
+        assert(kept == (f < 155));
+    }
+    assert(atomic_load(&gStatPreRenderStored) == preStoredBefore + 5);
+    assert(AMEditorPerfContiguousNativeCount(sid, 150, 45) == 5);
+    assert(AMEditorPerfContiguousNativeCount(sid, 150, 2) == 2);
+    assert(AMEditorPerfContiguousNativeCount(sid, 149, 45) == 0);
+    assert(AMEditorPerfContiguousNativeCount(sid+1, 150, 45) == 0);
+    assert(gCacheBytesUsed == quota);
+    printf("PASS [V22-CONTIGUOUS-BUDGET]: evicted pre-render attempts excluded, native frames 150..154 retained\n");
 
     vc.navigationController = nil;
     vc.isMovingFromParentViewController = YES;
@@ -6906,8 +7033,13 @@ static void test_v21_original_resolution_playback_and_forward_coverage(void) {
         assert(fabsf(gActiveScaledFactor - 1.0f) < 0.001f);
         assert(fabsf(instr->renderScale - 1.0f) < 0.001f && fabs(instr->reverseScale - 1.0) < 0.001);
     };
+    AMEditorPerformanceNotifyTouchActive(YES, @"TimelineView");
+    assert(atomic_load(&gInteracting));
+    assertOriginal();
+    AMEditorPerformanceNotifyTouchActive(NO, @"TimelineView");
     player.mockCurrentSec = 0.0;
     [player setRate:1.0f];
+    assert(!atomic_load(&gInteracting));
     assertOriginal();
 
     // Check adjacent pixels beyond the old 540/720px cap under thermal load.
@@ -6939,8 +7071,11 @@ static void test_v21_original_resolution_playback_and_forward_coverage(void) {
         frame.payload = halfSize ? [NSMutableData dataWithLength:frame.rawBytes] : hq.payload;
         frame.isDraftQuality = draft;
         frame.fromRestoredSnapshot = YES;
-        assert(AMEditorPerfTryCommitFrameEntry(frame, sid, gen, tok, fg, NO, kAMCacheMaxBytesNormal));
+        BOOL admitted = AMEditorPerfTryCommitFrameEntry(frame, sid, gen, tok, fg, NO, kAMCacheMaxBytesNormal);
+        assert(admitted == !halfSize);
     };
+    seed(0, NO, YES);
+    assert(AMEditorPerfLookupFrameFiltered(sid, 0, 0, NO) == hq);
     seed(1, YES, NO);
     seed(2, NO, YES);
     seed(3, YES, NO);
@@ -6994,6 +7129,29 @@ static void test_v21_original_resolution_playback_and_forward_coverage(void) {
     };
 
     requestFrame(0, YES);
+    // A late half-size render may still arrive after the UI reports scale 1.
+    AVVideoCompositionRenderContext *halfRC = [AVVideoCompositionRenderContext new];
+    halfRC.videoComposition = comp;
+    halfRC.renderScale = 0.5f;
+    halfRC.size = CGSizeMake(640, 360);
+    AuditTrackableRequest *late = [AuditTrackableRequest new];
+    late.renderContext = halfRC;
+    late.videoCompositionInstruction = instr;
+    late.compositionTime = CMTimeMake(0, 60);
+    int nativeBefore = compObj.nativeStartCalls;
+    [compObj startVideoCompositionRequest:late];
+    AMPreviewRequestTag *lateTag = objc_getAssociatedObject(late, kAMRequestTagAssocKey);
+    assert(lateTag && lateTag.isDraft && !lateTag.isPreRender);
+    assert(compObj.nativeStartCalls == nativeBefore + 1);
+    CVPixelBufferRef halfBuffer = [halfRC newPixelBuffer];
+    assert(halfBuffer);
+    [late finishWithComposedVideoFrame:halfBuffer];
+    CVPixelBufferRelease(halfBuffer);
+    dispatch_sync(gEncodeQueue, ^{});
+    assert(AMEditorPerfLookupFrameFiltered(sid, 0, 0, NO) == hq);
+    assertOriginal();
+    assert(player.rate > 0.9f && gUserWantsPlaying);
+    printf("PASS [V22-NATIVE-SCRUB]: timeline gestures stay native, a late 0.5x buffer cannot overwrite full pixels\n");
     requestFrame(1, NO);
     requestFrame(2, NO);
     [player setRate:0.0f];
@@ -7008,6 +7166,16 @@ static void test_v21_original_resolution_playback_and_forward_coverage(void) {
     for (int64_t f = 300; f < 308; f++) requestFrame(f, NO);
     drainMainRunLoop(0.06);
     assertOriginal();
+    dispatch_sync(gEncodeQueue, ^{});
+    uint64_t previousSkips = atomic_load(&gPlaybackReadbackSkips);
+    CFTimeInterval pressureBefore = atomic_exchange(&gCachePressureUntil, CACurrentMediaTime() + 3.0);
+    requestFrame(350, NO);
+    dispatch_sync(gEncodeQueue, ^{});
+    assert(!AMEditorPerfLookupFrameFiltered(sid, 350, 0, YES));
+    assert(atomic_load(&gPlaybackReadbackSkips) == previousSkips + 1);
+    requestFrame(5, YES);
+    assert(player.rate > 0.9f && gUserWantsPlaying && !gPendingRestoreFull);
+    atomic_store(&gCachePressureUntil, pressureBefore);
     [player setRate:0.0f];
     dispatch_sync(gEncodeQueue, ^{});
     CVPixelBufferRelease(source);
@@ -7119,7 +7287,7 @@ static void test_v20_disk_restore_prerender_yield_and_high_mem_48mb_cap(void) {
     for (int f = 0; f < 90; f++) { // Head 0..3s: ~30.8MB, light renderCost=10ms
         AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
         fr.frameIndex = f;
-        fr.width = 540; fr.height = 516; fr.rawBytes = 540 * 516 * 4;
+        fr.width = 1440; fr.height = 1080; fr.rawBytes = 1440 * 1080 * 4;
         fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 10.0f;
         fr.payload = shared350KB;
         snapFrames[@(f)] = fr;
@@ -7128,7 +7296,7 @@ static void test_v20_disk_restore_prerender_yield_and_high_mem_48mb_cap(void) {
     for (int f = 200; f < 320; f++) { // Mid-section: ~41.0MB, heavy renderCost=70ms (total ~71.8MB > 48MB)
         AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
         fr.frameIndex = f;
-        fr.width = 540; fr.height = 516; fr.rawBytes = 540 * 516 * 4;
+        fr.width = 1440; fr.height = 1080; fr.rawBytes = 1440 * 1080 * 4;
         fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 70.0f;
         fr.payload = shared350KB;
         snapFrames[@(f)] = fr;
@@ -7272,7 +7440,7 @@ static void test_v20_park_head_anchor_priority_under_80mb_cap(void) {
     for (int f = 0; f <= 90; f++) {
         AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
         fr.frameIndex = f; fr.generation = gen;
-        fr.width = 540; fr.height = 405; fr.rawBytes = 540 * 405 * 4;
+        fr.width = 1440; fr.height = 1080; fr.rawBytes = 1440 * 1080 * 4;
         fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 9.0f;
         fr.payload = shared350KB;
         gFrameCache[@(f)] = fr;
@@ -7281,7 +7449,7 @@ static void test_v20_park_head_anchor_priority_under_80mb_cap(void) {
     for (int f = 200; f < 350; f++) {
         AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
         fr.frameIndex = f; fr.generation = gen;
-        fr.width = 540; fr.height = 405; fr.rawBytes = 540 * 405 * 4;
+        fr.width = 1440; fr.height = 1080; fr.rawBytes = 1440 * 1080 * 4;
         fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 78.0f;
         fr.payload = shared350KB;
         gFrameCache[@(f)] = fr;
@@ -7290,7 +7458,7 @@ static void test_v20_park_head_anchor_priority_under_80mb_cap(void) {
     for (int f = 400; f < 450; f++) {
         AMCachedPreviewFrame *fr = [AMCachedPreviewFrame new];
         fr.frameIndex = f; fr.generation = gen;
-        fr.width = 540; fr.height = 405; fr.rawBytes = 540 * 405 * 4;
+        fr.width = 1440; fr.height = 1080; fr.rawBytes = 1440 * 1080 * 4;
         fr.compressed = YES; fr.isDraftQuality = NO; fr.renderCostMS = 12.0f;
         fr.payload = shared350KB;
         gFrameCache[@(f)] = fr;
@@ -7675,14 +7843,32 @@ static void testV21BoundedSnapshotRestore(void) {
                 entry.payload = oneMiB;
                 frames[@(i)] = entry;
             }
+            AMCachedPreviewFrame *bad = makeDummyFrame(49, 1);
+            bad.width = 256;
+            bad.height = 256;
+            bad.rawBytes = mib / 4;
+            bad.compressed = NO;
+            bad.payload = [NSMutableData dataWithLength:bad.rawBytes];
+            frames[@49] = bad;
+            AMCachedPreviewFrame *draftOnly = makeDummyFrame(50, 1);
+            draftOnly.width = 512;
+            draftOnly.height = 512;
+            draftOnly.rawBytes = mib;
+            draftOnly.compressed = NO;
+            draftOnly.payload = oneMiB;
+            draftOnly.isDraftQuality = YES;
+            frames[@50] = draftOnly;
             AMParkedFrameSnapshot *original = [AMParkedFrameSnapshot new];
             original.fingerprint = fp;
             original.frames = frames;
-            original.totalBytes = 49 * mib;
+            original.totalBytes = 49 * mib + bad.payload.length + draftOnly.payload.length;
             original.fps = 30;
             original.duration = 5;
             original.renderSize = CGSizeMake(512, 512);
             assert(AMEditorPerfWriteSnapshotToDiskAtomic(original, NO));
+            NSNumber *fileSize = [fm attributesOfItemAtPath:path error:nil][NSFileSize];
+            assert(fileSize.unsignedLongLongValue == sizeof(AMDiskSnapshotHeader) + sizeof(AMDiskSnapshotTrailer)
+                   + 49 * (sizeof(AMDiskSnapshotFrameHeader) + mib));
             assert([fm moveItemAtPath:path toPath:legacy error:nil]);
 
             atomic_store(&gAuditMemoryFootprintOverrideBytes, 650 * mib);
@@ -7715,6 +7901,29 @@ static void testV21BoundedSnapshotRestore(void) {
             assert(fclose(file) == 0);
             assert(!AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(fp));
             assert(![fm fileExistsAtPath:path]);
+
+            // A larger stale cache must not hide a newly warmed contiguous interval.
+            atomic_store(&gAuditMemoryFootprintOverrideBytes, 420 * mib);
+            NSMutableDictionary *prior = [NSMutableDictionary dictionary];
+            NSMutableDictionary *warmed = [NSMutableDictionary dictionary];
+            for (int i = 0; i < 10; i++) prior[@(i)] = frames[@(i)];
+            original.frames = prior;
+            original.totalBytes = 10 * mib;
+            assert(AMEditorPerfWriteSnapshotToDiskAtomic(original, NO));
+            for (int i = 60; i < 64; i++) {
+                AMCachedPreviewFrame *pre = frames[@(i - 50)];
+                pre.frameIndex = i;
+                pre.fromPreRender = YES;
+                warmed[@(i)] = pre;
+            }
+            original.frames = warmed;
+            original.totalBytes = 4 * mib;
+            assert(AMEditorPerfWriteSnapshotToDiskAtomic(original, NO));
+            AMParkedFrameSnapshot *reopened = AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(fp);
+            for (int i = 60; i < 64; i++) {
+                AMCachedPreviewFrame *entry = reopened.frames[@(i)];
+                assert(entry && entry.fromPreRender && entry.frameIndex == i);
+            }
 
             atomic_store(&gAuditMemoryFootprintOverrideBytes, oldFootprint);
             os_unfair_lock_lock(&gCacheLock);

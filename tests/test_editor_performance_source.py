@@ -66,7 +66,8 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfHasActiveUserGesture",
             "AMEditorPerfDrainPendingScrubIfIdle",
             "AMEditorPerfEncodeAndStorePixelBufferWithQuality",
-            "AMEditorPerfRequestScale",
+            "AMEditorPerfPrepareFullResolutionScrub",
+            "AMEditorPerfIsFullScale(rc.renderScale)",
             "AMEditorPerfLookupFrameFiltered",
             "AMEditorPerfHasExactHighQualityFrame",
             "AMEditorPerfTraceEvent",
@@ -286,15 +287,16 @@ class EditorPerformanceContractTests(unittest.TestCase):
         self.assertNotIn("aspectFiltered", PERF_SRC)
         self.assertNotIn("targetAspect", PERF_SRC)
 
-    def test_v21_original_resolution_playback_and_forward_coverage(self):
+    def test_v22_original_resolution_playback_and_forward_coverage(self):
         for token in (
-            "AMEditorPerformance v21 installed (Build 865)",
+            "AMEditorPerformance v22 installed (Build 865)",
             "AMEditorPerfPlayWindowFrames",
             "AMEditorPerfForwardCacheHitRatio",
             "AMEditorPerfRequestRestoreFullResolution",
         ):
             self.assertIn(token, PERF_SRC)
         for token in (
+            "AMEditorPerfRequestEnterDraftMode",
             "kAMPlayAdaptForwardWindowFrames",
             "kAMPlayScaleMid",
             "kAMPlayScaleLow",
