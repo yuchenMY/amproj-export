@@ -1,15 +1,14 @@
-// 猫鹤 AM · 编辑器流畅度优化与 AE 风格分段预渲染引擎（v20）
+// 猫鹤 AM · 编辑器预览与分段预渲染引擎（v21）
 // 核心保证：
 // 1. 严格隔离导出（ShareVC / highQualityRendering / renderMode != preview 100% 原生透传，成片画质与错误上报零改动）。
 // 2. 安全子类 Hook（class_addMethod + class_replaceMethod + isKindOfClass 校验），绝不污染 UIViewController/AVAsset 等基类。
 // 3. 局部脏区失效同锁推进 generation 并重标保留区间，彻底阻断旧在途渲染/延迟编码写回旧画面。
-// 4. 合成指令严格执行同锁零在途栅栏（gInFlightOrigInstrRenders == 0）+ 准入门闩，拖动草稿与播放自适应分辨率零 TOCTOU。
+// 4. 只有交互拖动允许临时草稿。播放和定格复用原生尺寸的精确帧。
 // 5. 零 CVPixelBufferPool 滞留 + Metal GPU 完成同步（v18/v19）：对每个 AMCompositorMetal 独立绑定其专属 MTLCommandQueue 提交 GPU Blit 到私有共享 MTLBuffer，待 GPU 完成回调后再解码入库；无法同步时严格 fail-closed 拒入库。
 // 6. 彻底修复 AUDIT-08：真实手势结束清理与暂停态高清恢复解耦，拖动结束紧接播放不残留 gInteracting / gTimelineFastScrolling。
 // 7. 退后台同步推进前台纪元、调度序号与缓存版本；自动续播严格受控，尊重所有用户/外设/切后台/片尾暂停。
 // 8. v11-v19 闭合预渲染归属丢标、换项归零误 seek、后台重建来源校验、完备输出依赖指纹 amfc_v2、权威 XML 识别与非编辑画布保护。
-// 9. v20 常态真机实证缺陷收敛：
-//    - 消除常温态播中 scale.play_adapt 424-515ms 停顿（大画幅重工程起播前一步 0.50f 且受前向 >=70% 命中保护；播中彻底消除 1.00->0.62->0.50 二次切档，仅 2.0s 内持续 >=4 次真实 miss 重载且前向 1.5s 覆盖率 <55% 才允许一步 0.50f）；
+// 9. 播放时不切换合成倍率。缓存覆盖率按工程帧率统计，不参与清晰度决策。
 //    - 抑制磁盘恢复期 pre.start 并发抢跑（gDiskRestoreInFlight 让位握手），并在 mem>600MB 时将恢复上限收紧至 48MB 保片头；
 //    - cache.park 80MB 截留强制 Tier 0 保片头 0..3s 连续锚点帧；
 //    - 多工程有界磁盘快照池 snap_<fp16>.bin（最多 4 工程 / 总计 <=220MB mtime LRU，兼容读旧 snapshot_v2.bin 并自动迁移清理）；
@@ -77,6 +76,7 @@ static uint64_t AMEditorPerfMemoryFootprintBytes(void) {
 @property (nonatomic, assign) BOOL compressed;
 @property (nonatomic, assign) BOOL isDraftQuality;
 @property (nonatomic, assign) BOOL fromRestoredSnapshot;
+@property (nonatomic, assign) BOOL fromPreRender;
 @property (nonatomic, strong) NSData *payload;
 @property (nonatomic, assign) uint64_t lastUseSeq;
 @property (nonatomic, assign) float renderCostMS;
@@ -310,6 +310,8 @@ static _Atomic int32_t gActiveLiveRenders = 0;
 
 // 性能诊断统计
 static _Atomic uint64_t gStatCacheHits = 0;
+// Playback-only counters, excluding interactive scrubs and paused display.
+static _Atomic uint64_t gPlayHits = 0, gPlayMisses = 0, gPlayPreHits = 0, gPlayRestoredHits = 0;
 static _Atomic uint64_t gStatCacheMisses = 0;
 static _Atomic uint64_t gStatCancelledScrub = 0;
 static _Atomic uint64_t gStatPreRendered = 0;
@@ -478,12 +480,8 @@ static BOOL gPendingRestoreFull = NO;
 static BOOL gPendingRefreshOnRestore = NO;
 static BOOL gInternalCompSwap = NO;
 static double gRecentRenderRingMS[6] = {0};
-static CFTimeInterval gRecentRenderRingAt[6] = {0};
 static int gRecentRenderRingIdx = 0;
 static int gRecentRenderRingCount = 0;
-static double gLastLiveRenderCostMS = 0.0;
-static CFTimeInterval gLastPlayScaleAdaptAt = 0;
-static const int64_t kAMPlayAdaptForwardWindowFrames = 45;
 static void (*gAuditBeforeFenceLockHook)(void) = NULL;
 static void (*gAuditDuringBarrierHook)(void) = NULL;
 static void (*gAuditBeforeDispatchLockHook)(void) = NULL;
@@ -601,8 +599,6 @@ static const size_t   kAMCacheMaxLongEdge     = 720;                        // 7
 static const size_t   kAMCacheHotLongEdge     = 540;                        // 高热/高内存轻量预览缓存
 static const float    kAMDraftRenderScaleHi   = 0.50f;                      // 重工程高速拖动/高负载草稿倍率（在途栅栏保护）
 static const float    kAMDraftRenderScaleMid  = 0.65f;
-static const float    kAMPlayScaleMid         = 0.62f;                      // 大工程自适应播放流畅档（像素量 38%）
-static const float    kAMPlayScaleLow         = 0.50f;                      // 严重过载播放保底流畅档（像素量 25%）
 
 // MARK: - 原始方法指针
 
@@ -935,9 +931,9 @@ static void AMEditorPerfEvictLockedToBudget(uint64_t budget) {
     if (gCacheBytesUsed <= budget || !gFrameCache.count) return;
     double fps = (gCachedFPS > 1.0) ? gCachedFPS : 30.0;
     int64_t playheadFrame = llround(MAX(0.0, gLastKnownPlayheadSec) * fps);
-    const int64_t kForwardProtectFrames = 210; // 保护播放头前向 7s 窗口，防止预渲染/回放自淘汰片头
-    const int64_t kScrubCushionFrames = 30;    // 保护播放头后方 1s 回拖缓冲
-    const int64_t kHeadAnchorFrames = 90;      // 保护工程片头 3s 锚点，抑制二遍重播 LRU 连锁抖动
+    const int64_t kForwardProtectFrames = llround(7.0 * fps);
+    const int64_t kScrubCushionFrames = llround(fps);
+    const int64_t kHeadAnchorFrames = llround(3.0 * fps);
     NSArray<AMCachedPreviewFrame *> *all = [gFrameCache.allValues sortedArrayUsingComparator:^NSComparisonResult(AMCachedPreviewFrame *a, AMCachedPreviewFrame *b) {
         int64_t af = a.frameIndex;
         int64_t bf = b.frameIndex;
@@ -1128,18 +1124,32 @@ static BOOL AMEditorPerfHasExactFrame(uint64_t sessionID, int64_t frameIndex) {
     return ok;
 }
 
+// Caller holds gCacheLock. Old snapshots may contain resized frames marked as full quality.
+static BOOL AMEditorPerfNativeFrameLocked(AMCachedPreviewFrame *entry) {
+    return entry && !entry.isDraftQuality && entry.payload.length &&
+           entry.generation == gCacheGenerationLocked &&
+           gCachedRenderSize.width > 1 && gCachedRenderSize.height > 1 &&
+           entry.width == (size_t)llround(gCachedRenderSize.width) &&
+           entry.height == (size_t)llround(gCachedRenderSize.height);
+}
+
 static BOOL AMEditorPerfHasExactHighQualityFrame(uint64_t sessionID, int64_t frameIndex) {
     os_unfair_lock_lock(&gCacheLock);
     BOOL ok = (gProjectSessionID == sessionID);
     if (ok) {
         AMCachedPreviewFrame *hit = gFrameCache[@(frameIndex)];
-        ok = (hit != nil && hit.generation == gCacheGenerationLocked && !hit.isDraftQuality);
+        ok = AMEditorPerfNativeFrameLocked(hit);
     }
     os_unfair_lock_unlock(&gCacheLock);
     return ok;
 }
 
-// v20: 计算播放头前向窗口 [startFrame .. startFrame+windowFrames] 有效缓存覆盖率（仅锁 gCacheLock，零锁序交叉）
+static int64_t AMEditorPerfPlayWindowFrames(double fps) {
+    if (!isfinite(fps) || fps < 10.0 || fps > 120.0) fps = 30.0;
+    return (int64_t)ceil(fps * 1.5);
+}
+
+// Half-open interval [startFrame, endFrame), clipped to the actual duration.
 static double AMEditorPerfForwardCacheHitRatio(uint64_t sessionID, int64_t startFrame, int64_t windowFrames) {
     if (sessionID == 0 || windowFrames <= 0) return 0.0;
     if (startFrame < 0) startFrame = 0;
@@ -1148,23 +1158,20 @@ static double AMEditorPerfForwardCacheHitRatio(uint64_t sessionID, int64_t start
         os_unfair_lock_unlock(&gCacheLock);
         return 0.0;
     }
-    uint64_t gen = gCacheGenerationLocked;
     int64_t endFrame = startFrame + windowFrames;
     if (gCachedDurationSec > 0.05 && gCachedFPS > 1.0) {
-        int64_t maxFrame = (int64_t)floor(gCachedDurationSec * gCachedFPS);
-        if (maxFrame >= startFrame && endFrame > maxFrame) {
-            endFrame = maxFrame;
-        }
+        int64_t frameCount = (int64_t)ceil(gCachedDurationSec * gCachedFPS - 1e-7);
+        endFrame = MIN(endFrame, frameCount);
     }
-    int64_t span = endFrame - startFrame + 1;
+    int64_t span = endFrame - startFrame;
     if (span <= 0) {
         os_unfair_lock_unlock(&gCacheLock);
         return 0.0;
     }
     int64_t hits = 0;
-    for (int64_t f = startFrame; f <= endFrame; f++) {
+    for (int64_t f = startFrame; f < endFrame; f++) {
         AMCachedPreviewFrame *entry = gFrameCache[@(f)];
-        if (entry && entry.generation == gen && entry.payload.length > 0) {
+        if (AMEditorPerfNativeFrameLocked(entry)) {
             hits++;
         }
     }
@@ -1236,6 +1243,7 @@ static BOOL AMEditorPerfTryCommitFrameEntry(AMCachedPreviewFrame *entry,
             uint64_t osz = (uint64_t)old.payload.length;
             gCacheBytesUsed = (gCacheBytesUsed > osz) ? (gCacheBytesUsed - osz) : 0;
         }
+        entry.fromPreRender = fromPreRender;
         entry.generation = gCacheGenerationLocked;
         entry.lastUseSeq = ++gCacheAccessSeq;
         gFrameCache[@(entry.frameIndex)] = entry;
@@ -2486,6 +2494,31 @@ static void AMEditorPerfPruneDiskSnapshotPool(NSString *dir, NSString * _Nullabl
     }
 }
 
+// 同一串行磁盘队列内比较快照。校验模式不保留帧，仅当旧快照覆盖更多帧时才扫描全文件。
+static AMParkedFrameSnapshot * _Nullable AMEditorPerfScanSnapshot(NSString *filePath,
+                                                                  NSString *expectedFP,
+                                                                  uint64_t payloadBudget,
+                                                                  NSUInteger replacingCount);
+
+static BOOL AMEditorPerfPreserveLargerSnapshot(AMParkedFrameSnapshot *snap, NSString *finalPath,
+                                              NSUInteger replacingCount) {
+    if (!replacingCount || replacingCount >= kAMDiskSnapshotMaxFrames) return NO;
+    BOOL preserve = AMEditorPerfScanSnapshot(finalPath, snap.fingerprint, 0, replacingCount) != nil;
+    if (!preserve) {
+        NSString *legacy = AMEditorPerfLegacyDiskSnapshotV2Path();
+        preserve = AMEditorPerfScanSnapshot(legacy, snap.fingerprint, 0, replacingCount) != nil;
+        if (preserve && rename(legacy.fileSystemRepresentation, finalPath.fileSystemRepresentation) == 0) {
+            AMEditorPerfPruneDiskSnapshotPool(finalPath.stringByDeletingLastPathComponent, finalPath.lastPathComponent);
+        }
+    }
+    if (!preserve) return NO;
+    // 快速重进时指纹核验也在磁盘队列上；撤回本次小快照，避免 RAM 命中遮住完整磁盘帧。
+    os_unfair_lock_lock(&gCacheLock);
+    if (gParkedCacheSnapshot == snap) gParkedCacheSnapshot = nil;
+    os_unfair_lock_unlock(&gCacheLock);
+    return YES;
+}
+
 static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, BOOL forBackground) {
     if (!snap || snap.fingerprint.length != 64 || !snap.frames.count) return NO;
     NSString *dir = AMEditorPerfDiskSnapshotDir();
@@ -2517,7 +2550,24 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
     [fm removeItemAtPath:tmpPath error:nil];
 
     BOOL ok = NO;
-    FILE *fp = fopen(tmpPath.fileSystemRepresentation, "wb");
+    NSArray<AMCachedPreviewFrame *> *sorted = [snap.frames.allValues sortedArrayUsingComparator:
+        ^NSComparisonResult(AMCachedPreviewFrame *a, AMCachedPreviewFrame *b) {
+            if (a.frameIndex < b.frameIndex) return NSOrderedAscending;
+            if (a.frameIndex > b.frameIndex) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    NSMutableArray<AMCachedPreviewFrame *> *kept = [NSMutableArray arrayWithCapacity:MIN(sorted.count, (NSUInteger)kAMDiskSnapshotMaxFrames)];
+    uint64_t accumBytes = sizeof(AMDiskSnapshotHeader) + sizeof(AMDiskSnapshotTrailer);
+    for (AMCachedPreviewFrame *f in sorted) {
+        if (kept.count >= kAMDiskSnapshotMaxFrames) break;
+        if (!f.payload.length || f.payload.length > 4096ULL * 4096ULL * 4ULL) continue;
+        uint64_t need = sizeof(AMDiskSnapshotFrameHeader) + (uint64_t)f.payload.length;
+        if (accumBytes + need > kAMDiskSnapshotMaxBytes) continue;
+        accumBytes += need;
+        [kept addObject:f];
+    }
+    BOOL preserved = AMEditorPerfPreserveLargerSnapshot(snap, finalPath, kept.count);
+    FILE *fp = preserved ? NULL : fopen(tmpPath.fileSystemRepresentation, "wb");
     if (fp) {
         AMDiskSnapshotHeader hdr;
         memset(&hdr, 0, sizeof(hdr));
@@ -2532,23 +2582,6 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
             memcpy(hdr.fingerprint, fpUTF8, 64);
         }
 
-        // 先按 frameIndex 排序写出，总大小严格不超过 kAMDiskSnapshotMaxBytes
-        NSArray<AMCachedPreviewFrame *> *sorted = [snap.frames.allValues sortedArrayUsingComparator:
-            ^NSComparisonResult(AMCachedPreviewFrame *a, AMCachedPreviewFrame *b) {
-                if (a.frameIndex < b.frameIndex) return NSOrderedAscending;
-                if (a.frameIndex > b.frameIndex) return NSOrderedDescending;
-                return NSOrderedSame;
-            }];
-        NSMutableArray<AMCachedPreviewFrame *> *kept = [NSMutableArray arrayWithCapacity:MIN(sorted.count, (NSUInteger)kAMDiskSnapshotMaxFrames)];
-        uint64_t accumBytes = sizeof(AMDiskSnapshotHeader) + sizeof(AMDiskSnapshotTrailer);
-        for (AMCachedPreviewFrame *f in sorted) {
-            if (kept.count >= kAMDiskSnapshotMaxFrames) break;
-            if (!f.payload.length || f.payload.length > 8 * 1024 * 1024) continue;
-            uint64_t need = sizeof(AMDiskSnapshotFrameHeader) + (uint64_t)f.payload.length;
-            if (accumBytes + need > kAMDiskSnapshotMaxBytes) continue;
-            accumBytes += need;
-            [kept addObject:f];
-        }
         hdr.frameCount = (uint32_t)kept.count;
 
         uint64_t hash = 14695981039346656037ULL;
@@ -2567,7 +2600,7 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
             fh.height = (uint32_t)f.height;
             fh.rawBytes = (uint32_t)f.rawBytes;
             fh.payloadLen = (uint32_t)f.payload.length;
-            fh.flags = (f.compressed ? 1u : 0u) | (f.isDraftQuality ? 2u : 0u);
+            fh.flags = (f.compressed ? 1u : 0u) | (f.isDraftQuality ? 2u : 0u) | (f.fromPreRender ? 4u : 0u);
             fh.renderCostMS = f.renderCostMS;
             if (fwrite(&fh, sizeof(fh), 1, fp) != 1 ||
                 fwrite(f.payload.bytes, 1, f.payload.length, fp) != f.payload.length) {
@@ -2590,7 +2623,10 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
         if (fclose(fp) != 0) ok = NO;
     }
 
-    if (ok && !atomic_load(&bgExpired)) {
+    if (preserved) {
+        ok = YES;
+        AMEditorPerfTraceEvent(@"cache.disk_keep", @"reason=more_frames");
+    } else if (ok && !atomic_load(&bgExpired)) {
         if (rename(tmpPath.fileSystemRepresentation, finalPath.fileSystemRepresentation) != 0) {
             ok = NO;
             [fm removeItemAtPath:tmpPath error:nil];
@@ -2617,8 +2653,10 @@ static BOOL AMEditorPerfWriteSnapshotToDiskAtomic(AMParkedFrameSnapshot *snap, B
     return ok;
 }
 
-static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotAtPathMatchingFingerprint(NSString *filePath,
-                                                                                           NSString *expectedFP) {
+static AMParkedFrameSnapshot * _Nullable AMEditorPerfScanSnapshot(NSString *filePath,
+                                                                  NSString *expectedFP,
+                                                                  uint64_t payloadBudget,
+                                                                  NSUInteger replacingCount) {
     if (!filePath.length || expectedFP.length != 64) return nil;
 
     FILE *fp = fopen(filePath.fileSystemRepresentation, "rb");
@@ -2628,7 +2666,7 @@ static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotAtPathMatchingF
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
         memcmp(hdr.magic, "AMFC0002", 8) != 0 ||
         hdr.version != 2 ||
-        hdr.frameCount == 0 ||
+        hdr.frameCount <= replacingCount ||
         hdr.frameCount > kAMDiskSnapshotMaxFrames) {
         fclose(fp);
         return nil;
@@ -2641,26 +2679,44 @@ static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotAtPathMatchingF
 
     uint64_t hash = AMEditorPerfFNV1aUpdate(14695981039346656037ULL, (const uint8_t *)&hdr, sizeof(hdr));
     uint64_t totalPayload = 0;
+    uint64_t retainedPayload = 0;
+    uint8_t scratch[16 * 1024];
     NSMutableDictionary<NSNumber *, AMCachedPreviewFrame *> *frames = [NSMutableDictionary dictionaryWithCapacity:hdr.frameCount];
     BOOL corrupt = NO;
 
     for (uint32_t i = 0; i < hdr.frameCount; i++) {
         AMDiskSnapshotFrameHeader fh;
         if (fread(&fh, sizeof(fh), 1, fp) != 1) { corrupt = YES; break; }
-        if (fh.payloadLen == 0 || fh.payloadLen > 8 * 1024 * 1024 ||
+        if (fh.payloadLen == 0 || fh.payloadLen > 4096ULL * 4096ULL * 4ULL ||
             fh.width == 0 || fh.height == 0 || fh.width > 4096 || fh.height > 4096 ||
             totalPayload + fh.payloadLen > kAMDiskSnapshotMaxBytes) {
             corrupt = YES;
             break;
         }
-        NSMutableData *payload = [NSMutableData dataWithLength:fh.payloadLen];
-        if (!payload || fread(payload.mutableBytes, 1, fh.payloadLen, fp) != fh.payloadLen) {
+        hash = AMEditorPerfFNV1aUpdate(hash, (const uint8_t *)&fh, sizeof(fh));
+        totalPayload += fh.payloadLen;
+        // v2 按帧号升序写入。超出预算的帧仍分块参与 FNV 校验，绝不持有整帧或跳过尾部。
+        if (retainedPayload + fh.payloadLen > payloadBudget) {
+            for (size_t remaining = fh.payloadLen; remaining > 0;) {
+                size_t chunk = MIN(remaining, sizeof(scratch));
+                if (fread(scratch, 1, chunk, fp) != chunk) { corrupt = YES; break; }
+                hash = AMEditorPerfFNV1aUpdate(hash, scratch, chunk);
+                remaining -= chunk;
+            }
+            if (corrupt) break;
+            continue;
+        }
+        NSMutableData *payload = [[NSMutableData alloc] initWithLength:fh.payloadLen];
+        if (!payload) {
+            fclose(fp);
+            return nil;
+        }
+        if (fread(payload.mutableBytes, 1, fh.payloadLen, fp) != fh.payloadLen) {
             corrupt = YES;
             break;
         }
-        hash = AMEditorPerfFNV1aUpdate(hash, (const uint8_t *)&fh, sizeof(fh));
         hash = AMEditorPerfFNV1aUpdate(hash, (const uint8_t *)payload.bytes, fh.payloadLen);
-        totalPayload += fh.payloadLen;
+        retainedPayload += fh.payloadLen;
 
         AMCachedPreviewFrame *entry = [AMCachedPreviewFrame new];
         entry.frameIndex = fh.frameIndex;
@@ -2669,6 +2725,7 @@ static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotAtPathMatchingF
         entry.rawBytes = fh.rawBytes;
         entry.compressed = ((fh.flags & 1u) != 0);
         entry.isDraftQuality = ((fh.flags & 2u) != 0);
+        entry.fromPreRender = ((fh.flags & 4u) != 0);
         entry.renderCostMS = fh.renderCostMS;
         entry.payload = payload;
         frames[@(fh.frameIndex)] = entry;
@@ -2686,19 +2743,33 @@ static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotAtPathMatchingF
     }
     fclose(fp);
 
-    if (corrupt || !frames.count) {
+    if (corrupt) {
         [NSFileManager.defaultManager removeItemAtPath:filePath error:nil];
         return nil;
     }
+    if (!frames.count && !replacingCount) return nil;
 
     AMParkedFrameSnapshot *snap = [AMParkedFrameSnapshot new];
     snap.fingerprint = expectedFP;
     snap.fps = hdr.fps;
     snap.duration = hdr.duration;
     snap.renderSize = CGSizeMake(hdr.width, hdr.height);
-    snap.totalBytes = totalPayload;
+    snap.totalBytes = retainedPayload;
     snap.frames = frames;
     return snap;
+}
+
+static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotAtPathMatchingFingerprint(NSString *filePath,
+                                                                                           NSString *expectedFP) {
+    uint64_t footprint = AMEditorPerfMemoryFootprintBytes();
+    uint64_t budget = kAMDiskSnapshotMaxBytes;
+    if (footprint > kAMRestoreTightMemThreshold) {
+        // 给对象和其他并发分配留余量，逼近 900 MiB 时不再读取新的帧载荷。
+        const uint64_t ceiling = 880ULL * 1024ULL * 1024ULL;
+        if (footprint >= ceiling) return nil;
+        budget = MIN(kAMRestoreTightMaxBytes, ceiling - footprint);
+    }
+    return AMEditorPerfScanSnapshot(filePath, expectedFP, budget, 0);
 }
 
 static AMParkedFrameSnapshot * _Nullable AMEditorPerfReadSnapshotFromDiskMatchingFingerprint(NSString *expectedFP) {
@@ -2973,6 +3044,7 @@ static NSUInteger AMEditorPerfApplyRestoredSnapshotLocked(AMParkedFrameSnapshot 
         copy.compressed = src.compressed;
         copy.isDraftQuality = src.isDraftQuality;
         copy.fromRestoredSnapshot = YES;
+        copy.fromPreRender = src.fromPreRender;
         copy.payload = src.payload;
         copy.renderCostMS = src.renderCostMS;
         copy.lastUseSeq = ++gCacheAccessSeq;
@@ -3044,6 +3116,7 @@ static void AMEditorPerfArchiveCacheSnapshotIfSafe(BOOL forBackground) {
                 cloned.rawBytes = f.rawBytes;
                 cloned.compressed = f.compressed;
                 cloned.isDraftQuality = f.isDraftQuality;
+                cloned.fromPreRender = f.fromPreRender;
                 cloned.payload = f.payload;
                 cloned.renderCostMS = f.renderCostMS;
                 dict[@(f.frameIndex)] = cloned;
@@ -4061,34 +4134,32 @@ static void AMEditorPerfCompressAndCommitBGRAOnEncodeQueue(const uint8_t *srcBas
     size_t dstW = srcW;
     size_t dstH = srcH;
     size_t longEdge = MAX(srcW, srcH);
-    if (longEdge > targetLongEdge) {
+    if (isDraftQuality && longEdge > targetLongEdge) {
         double ratio = (double)targetLongEdge / (double)longEdge;
         dstW = MAX((size_t)32, ((size_t)llround(srcW * ratio)) & ~(size_t)1);
         dstH = MAX((size_t)32, ((size_t)llround(srcH * ratio)) & ~(size_t)1);
     }
     size_t dstStride = dstW * 4;
     size_t rawSize = dstStride * dstH;
-    NSMutableData *rawCopy = [NSMutableData dataWithLength:rawSize];
-    uint8_t *rawBuf = (uint8_t *)rawCopy.mutableBytes;
-    if (!rawBuf) return;
-
-    BOOL scaledOK = NO;
-    if (dstW == srcW && dstH == srcH) {
-        if (srcStride == dstStride) {
-            memcpy(rawBuf, srcBase, rawSize);
-        } else {
+    // A tightly packed readback stays valid on this queue through compression.
+    // Only materialize an intermediate buffer for padding or a scrub resize.
+    NSMutableData *rawCopy = nil;
+    const uint8_t *rawBuf = srcBase;
+    if (dstW != srcW || dstH != srcH || srcStride != dstStride) {
+        rawCopy = [NSMutableData dataWithLength:rawSize];
+        uint8_t *dst = rawCopy.mutableBytes;
+        if (!dst) return;
+        if (dstW == srcW && dstH == srcH) {
             for (size_t y = 0; y < dstH; y++) {
-                memcpy(rawBuf + y * dstStride, srcBase + y * srcStride, dstStride);
+                memcpy(dst + y * dstStride, srcBase + y * srcStride, dstStride);
             }
+        } else {
+            vImage_Buffer vSrc = {(void *)srcBase, srcH, srcW, srcStride};
+            vImage_Buffer vDst = {dst, dstH, dstW, dstStride};
+            if (vImageScale_ARGB8888(&vSrc, &vDst, NULL, kvImageNoFlags) != kvImageNoError) return;
         }
-        scaledOK = YES;
-    } else {
-        vImage_Buffer vSrc = {(void *)srcBase, srcH, srcW, srcStride};
-        vImage_Buffer vDst = {rawBuf, dstH, dstW, dstStride};
-        vImage_Error err = vImageScale_ARGB8888(&vSrc, &vDst, NULL, kvImageNoFlags);
-        scaledOK = (err == kvImageNoError);
+        rawBuf = dst;
     }
-    if (!scaledOK) return;
 
     size_t compCap = rawSize + 1024;
     if (gEncodeCompScratchCap < compCap) {
@@ -4109,7 +4180,7 @@ static void AMEditorPerfCompressAndCommitBGRAOnEncodeQueue(const uint8_t *srcBas
         }
     }
     if (!payload) {
-        payload = [rawCopy copy];
+        payload = rawCopy ?: [NSData dataWithBytes:rawBuf length:rawSize];
     }
 
     AMCachedPreviewFrame *entry = [[AMCachedPreviewFrame alloc] init];
@@ -4393,6 +4464,9 @@ static BOOL AMEditorPerfDecodeFrameIntoPixelBuffer(AMCachedPreviewFrame *entry,
     if (CVPixelBufferGetPixelFormatType(dstBuffer) != kCVPixelFormatType_32BGRA) return NO;
     if (entry.width < 32 || entry.height < 32 || entry.width > 4096 || entry.height > 4096) return NO;
     if (entry.rawBytes != entry.width * entry.height * 4) return NO;
+    if (!entry.isDraftQuality &&
+        (entry.width != CVPixelBufferGetWidth(dstBuffer) ||
+         entry.height != CVPixelBufferGetHeight(dstBuffer))) return NO;
 
     os_unfair_lock_lock(&gDecodeScratchLock);
     const uint8_t *srcPixels = NULL;
@@ -4505,7 +4579,7 @@ static void AMEditorPerfUpdateCacheBarOnMain(void) {
         for (NSNumber *k in gFrameCache) {
             AMCachedPreviewFrame *entry = gFrameCache[k];
             if (!entry) continue;
-            if (entry.isDraftQuality) {
+            if (!AMEditorPerfNativeFrameLocked(entry)) {
                 [draftKeys addObject:k];
             } else {
                 [hqKeys addObject:k];
@@ -5404,22 +5478,22 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
         os_unfair_lock_unlock(&gCacheLock);
 
         int64_t curFrame = llround(curSec * fps);
-        int64_t maxFrame = (int64_t)floor(durationSec * fps);
+        int64_t maxFrame = (int64_t)ceil(durationSec * fps - 1e-7) - 1;
 
         // 真·AE 播放头前方优先分段预渲染：
-        // 阶段 1：优先填补播放头前方 0 ~ 4.0s 完全空白帧（点播放从第 1 帧起 0.4ms 缓存直冲）
+        // 优先连续填充播放头前方的原尺寸帧，包括只有旧草稿的时间点。
         // 阶段 2：前方 4 ~ 14s + 后方 3s 每 3 帧空白锚点（来回快拖秒出画面）
         // 阶段 3：逐帧填满前方 4 ~ 11s + 后方 2s 空白帧
         // 阶段 4：将播放头前后已缓存的降清帧自动高清升级为 1.0 原画质量
         NSMutableArray<NSNumber *> *targets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
         int64_t immediateFwd = criticalThermal
-            ? (int64_t)MIN(45.0, ceil(fps * 1.5))
-            : (int64_t)MIN(140.0, ceil(fps * 4.0));
-        NSUInteger immediateCap = criticalThermal ? 45 : 120;
+            ? MIN(45LL, AMEditorPerfPlayWindowFrames(fps))
+            : (int64_t)MIN(240.0, ceil(fps * 4.0));
+        NSUInteger immediateCap = (NSUInteger)immediateFwd;
         for (int64_t d = 0; d <= immediateFwd && targets.count < immediateCap; d++) {
             int64_t f = curFrame + d;
-            if (f >= 0 && f <= maxFrame && !AMEditorPerfHasExactFrame(sessionID, f)) {
+            if (f >= 0 && f <= maxFrame && !AMEditorPerfHasExactHighQualityFrame(sessionID, f)) {
                 NSNumber *n = @(f);
                 [targets addObject:n];
                 [seen addObject:n];
@@ -5446,7 +5520,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
             }
             int64_t denseFwd = (int64_t)MIN(340.0, ceil(fps * 11.0));
             int64_t denseBwd = (int64_t)MIN(60.0, ceil(fps * 2.0));
-            for (int64_t d = immediateFwd + 1; d <= denseFwd && targets.count < 330; d++) {
+            for (int64_t d = immediateFwd; d <= denseFwd && targets.count < 330; d++) {
                 int64_t f = curFrame + d;
                 NSNumber *n = @(f);
                 if (f >= 0 && f <= maxFrame && ![seen containsObject:n] && !AMEditorPerfHasExactFrame(sessionID, f)) {
@@ -5509,7 +5583,7 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
         }
         generator.appliesPreferredTrackTransform = YES;
         // v18: 禁用 AVAssetImageGenerator 内部 maximumSize 缩放，令其严格以原生 1.0 renderSize 出图，
-        // 再经 Metal 同队列同步回读后按 kAMCacheMaxLongEdge 统一等比缩放，彻底杜绝尺寸/画幅偏差！
+        // 原始像素无损压缩，压力大时只缩短缓存区间。
         generator.maximumSize = CGSizeZero;
         generator.requestedTimeToleranceBefore = kCMTimeZero;
         generator.requestedTimeToleranceAfter = kCMTimeZero;
@@ -5761,7 +5835,7 @@ static void AMEditorPerfTraceEvent(NSString *eventName, NSString * _Nullable ext
         @"%.3f ev=%@ rate=%.2f tcs=%ld wait=%@ ist=%ld ierr=%@ cur=%.2f/%.2f "
         @"inF=%d/%d pScrub=%d pre=%d inter=%d wantP=%d sc=%.2f "
         @"hit=%llu miss=%llu preC=%llu preOK=%llu preRej=%llu cxl=%llu errRec=%llu stlRec=%llu bgRec=%llu pCopy=%llu mSync=%llu/%llu "
-        @"r=%.1fms rec=%.1fms f=%lu cMB=%.1f mem=%.1fMB th=%ld %@\n",
+        @"r=%.1fms rec=%.1fms f=%lu cMB=%.1f mem=%.1fMB th=%ld playHit=%llu playMiss=%llu preHit=%llu restoredHit=%llu %@\n",
         wall, eventName ?: @"?", rate, tcs, waitReason, itemStatus, itemErrStr, curSec, dur,
         liveInFlight, origInFlight, hasPendingScrub ? 1 : 0, preActive ? 1 : 0,
         atomic_load(&gInteracting) ? 1 : 0, wantsPlay ? 1 : 0, factor,
@@ -5779,6 +5853,8 @@ static void AMEditorPerfTraceEvent(NSString *eventName, NSString * _Nullable ext
         (unsigned long long)atomic_load(&gStatMetalSyncDrops),
         avgRenderMS, recentAvgMS, (unsigned long)cachedCount,
         (double)bytes / (1024.0 * 1024.0), memMB, thermal,
+        (unsigned long long)atomic_load(&gPlayHits), (unsigned long long)atomic_load(&gPlayMisses),
+        (unsigned long long)atomic_load(&gPlayPreHits), (unsigned long long)atomic_load(&gPlayRestoredHits),
         extraDetail ?: @""];
 
     NSString *path = gTraceLogPath;
@@ -6074,8 +6150,6 @@ static void hooked_ProjectEditVC_viewWillAppear(id self, SEL _cmd, BOOL animated
         atomic_store(&gStatMetalRenderTotalUS, 0);
         gRecentRenderRingCount = 0;
         gRecentRenderRingIdx = 0;
-        memset(gRecentRenderRingAt, 0, sizeof(gRecentRenderRingAt));
-        gLastLiveRenderCostMS = 0.0;
         gConsecutiveAutoResumes = 0;
         gLastStallPlayheadSec = -1.0;
         AMEditorPerfCancelPendingBgRebuildResumeLocked();
@@ -6178,8 +6252,6 @@ static void hooked_ProjectEditVC_viewDidDisappear(id self, SEL _cmd, BOOL animat
         atomic_store(&gStatMetalRenderTotalUS, 0);
         gRecentRenderRingCount = 0;
         gRecentRenderRingIdx = 0;
-        memset(gRecentRenderRingAt, 0, sizeof(gRecentRenderRingAt));
-        gLastLiveRenderCostMS = 0.0;
         gPendingTargetScale = 0.0f;
         gPendingTargetForPlayback = NO;
         gConsecutiveAutoResumes = 0;
@@ -6396,16 +6468,9 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
         }
         id firstInstr = vc.instructions.firstObject;
         BOOL compSwitched = NO;
-        BOOL shouldReapplyPlayScale = NO;
-        float carryPlayScale = 1.0f;
         if (vc.renderScale >= 0.99f || gOrigVideoComp == nil) {
             compSwitched = (gOrigVideoComp != nil && gOrigVideoComp != vc);
             BOOL wasDraftOrPendingRestore = gDraftModeActive || gPendingRestoreFull;
-            if (compSwitched && gUserWantsPlaying && gDraftModeActive &&
-                gActiveScaledFactor >= 0.45f && gActiveScaledFactor < 0.96f) {
-                shouldReapplyPlayScale = YES;
-                carryPlayScale = gActiveScaledFactor;
-            }
             BOOL hasReusedScaledInstr = NO;
             if (wasDraftOrPendingRestore) {
                 for (id ins in vc.instructions) {
@@ -6442,10 +6507,6 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
                 gDraftModeActive = NO;
                 gActiveScaledFactor = 1.0f;
                 gPendingRestoreFull = NO;
-            }
-            if (compSwitched && gUserWantsPlaying) {
-                // 换项后原生 setVideoComposition 将倍率复原为 1.00 时，允许播放自适应无需干等 2s 冷却立即生效
-                gLastPlayScaleAdaptAt = 0;
             }
         }
         BOOL suppressIdlePreRender = gUserWantsPlaying || gBgPauseCandidateActive || gBgRebuildAwaitingSeek;
@@ -6600,10 +6661,6 @@ static void AMEditorPerfBindLiveItemForSession(AVPlayer * _Nullable player, AVPl
             }
             atomic_store(&gStatCacheBarLastCount, 0);
             AMEditorPerfUpdateCacheBarOnMain();
-        }
-        if (shouldReapplyPlayScale && atomic_load(&gEditorActive) && !atomic_load(&gExportActive) && atomic_load(&gAppInForeground)) {
-            // v16: 真实重建导致原生 setVideoComposition 覆写回 1.00 时，立即保持原播放流畅倍率，消除头 6 帧全分辨率飙升！
-            AMEditorPerfRequestScale(carryPlayScale, YES);
         }
         if (needFingerprintResolve && atomic_load(&gEditorActive) && !atomic_load(&gExportActive) && atomic_load(&gAppInForeground)) {
             AMEditorPerfScheduleProjectFingerprintAndRestore(
@@ -6991,8 +7048,6 @@ static void AMEditorPerfAttemptAutoResumeOnStall(AVPlayer *player, AVPlayerItem 
 }
 
 static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
-    BOOL shouldAdaptPlayScale = NO;
-    float desiredPlayScale = 1.0f;
     BOOL wasDraftAtPause = NO;
     BOOL isMain = NSThread.isMainThread;
     BOOL isBgPauseCandidate = NO;
@@ -7010,7 +7065,7 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
     double startFwdHitRatio = 0.0;
     if (rate > 0.01f && cachedSid != 0) {
         int64_t startCurFrame = llround(MAX(0.0, curSecBefore) * cachedFPS);
-        startFwdHitRatio = AMEditorPerfForwardCacheHitRatio(cachedSid, startCurFrame, kAMPlayAdaptForwardWindowFrames);
+        startFwdHitRatio = AMEditorPerfForwardCacheHitRatio(cachedSid, startCurFrame, AMEditorPerfPlayWindowFrames(cachedFPS));
     }
 
     CFTimeInterval now = CACurrentMediaTime();
@@ -7035,41 +7090,6 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
                 gLastBgRebuildPlayheadSec = -1.0;
                 gBgRebuildWindowAnchorSec = -1.0;
                 AMEditorPerfCancelPendingBgRebuildResumeLocked();
-            }
-            // v20: 计算重工程起播自适应档位：
-            // 1) 内部重建续播（isInternalResume）保留现行自适应倍率；
-            // 2) 起播前向 1.5s 窗口 [curFrame..curFrame+45] 已高命中 >=70% 时，保持 1.00 全画质播放；
-            // 3) 大画幅重工程（maxEdge>=1200 且满足 渲染均值>=22ms / effectCount>=8 / 最近单帧>=25ms / Serious+ 温控）
-            //    暂停->播放瞬间一步到位 kAMPlayScaleLow (0.50f)，消除常温态播放中途切档 424-515ms 停顿！
-            if (isInternalResume && gDraftModeActive &&
-                gActiveScaledFactor >= 0.45f && gActiveScaledFactor < 0.96f) {
-                shouldAdaptPlayScale = YES;
-                desiredPlayScale = gActiveScaledFactor;
-            } else {
-                AVVideoComposition *origComp = gOrigVideoComp;
-                if (origComp) {
-                    CGSize rsz = origComp.renderSize;
-                    CGFloat maxEdge = MAX(rsz.width, rsz.height);
-                    uint64_t mCnt = atomic_load(&gStatMetalRenderCount);
-                    double avgMS = mCnt ? ((double)atomic_load(&gStatMetalRenderTotalUS) / (double)mCnt / 1000.0) : 0.0;
-                    double recMS = AMEditorPerfRecentRenderAverageMSLocked();
-                    double refMS = (gRecentRenderRingCount >= 4 && recMS > 1.0) ? recMS : avgMS;
-                    double lastMS = gLastLiveRenderCostMS;
-                    NSProcessInfoThermalState th = AMEditorPerfCurrentThermalState();
-                    if (startFwdHitRatio >= 0.70) {
-                        shouldAdaptPlayScale = NO;
-                    } else if (maxEdge >= 1200.0 &&
-                               (refMS >= 22.0 || cachedEffectCount >= 8 || lastMS >= 25.0 ||
-                                th >= NSProcessInfoThermalStateSerious)) {
-                        shouldAdaptPlayScale = YES;
-                        desiredPlayScale = kAMPlayScaleLow;
-                    } else if (maxEdge >= 900.0 &&
-                               (refMS >= 26.0 || th >= NSProcessInfoThermalStateSerious)) {
-                        shouldAdaptPlayScale = YES;
-                        desiredPlayScale = (refMS >= 46.0 || th >= NSProcessInfoThermalStateSerious)
-                            ? kAMPlayScaleLow : kAMPlayScaleMid;
-                    }
-                }
             }
         } else {
             // [GEMINI-AUDIT-06] 尊重所有真实用户/外设/切后台/片尾暂停！
@@ -7127,14 +7147,10 @@ static void hooked_AVPlayer_setRate(id self, SEL _cmd, float rate) {
             atomic_store(&gTimelineFastScrolling, false);
             AMEditorPerfDrainPendingScrubIfIdle();
         }
-        if (shouldAdaptPlayScale) {
-            AMEditorPerfRequestScale(desiredPlayScale, YES);
-        } else {
-            AMEditorPerfRequestRestoreFullResolution(NO);
-        }
+        AMEditorPerfRequestRestoreFullResolution(NO);
         AMEditorPerfTraceEvent(@"play.start",
                                [NSString stringWithFormat:@"rate=%.2f internal=%d adapt=%.2f fwd=%.2f fx=%lu",
-                                rate, isInternalResume ? 1 : 0, shouldAdaptPlayScale ? desiredPlayScale : 1.0f,
+                                rate, isInternalResume ? 1 : 0, 1.0,
                                 startFwdHitRatio, (unsigned long)cachedEffectCount]);
     }
 
@@ -8048,6 +8064,9 @@ static void AMEditorPerfDispatchRequestToNative(id compositor, SEL sel,
     objc_setAssociatedObject(request, kAMRequestTagAssocKey, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!isPreRenderReq) {
         atomic_fetch_add(&gStatCacheMisses, 1);
+        if (atomic_load(&gUserWantsPlayingFast) && !atomic_load(&gInteracting)) {
+            atomic_fetch_add(&gPlayMisses, 1);
+        }
     }
 
     orig_AMCompositor_startRequest(compositor, sel, request);
@@ -8256,13 +8275,23 @@ static void hooked_AMCompositor_startRequest(id self, SEL _cmd,
     BOOL allowCacheHit = !isPreRenderReq && !bypassOnce && !bypassAuditCache && !isPlaceholder &&
                          (ingress.sessionID == curSessionID) && (ingress.generation == curGen);
     if (allowCacheHit) {
-        BOOL allowDraftCache = atomic_load(&gInteracting) || atomic_load(&gUserWantsPlayingFast) || isDraftReq;
-        int64_t fuzzy = (atomic_load(&gTimelineFastScrolling) && !atomic_load(&gEditingParameter)) ? 3 : 0;
+        BOOL allowDraftCache = atomic_load(&gInteracting) && !atomic_load(&gUserWantsPlayingFast);
+        int64_t fuzzy = (allowDraftCache && atomic_load(&gTimelineFastScrolling) && !atomic_load(&gEditingParameter)) ? 3 : 0;
         AMCachedPreviewFrame *cached = AMEditorPerfLookupFrameFiltered(curSessionID, frameIndex, fuzzy, allowDraftCache);
         if (cached) {
             CVPixelBufferRef outBuf = [rc newPixelBuffer];
             if (outBuf) {
-                if (AMEditorPerfDecodeFrameIntoPixelBuffer(cached, outBuf)) {
+                if (AMEditorPerfDecodeFrameIntoPixelBuffer(cached, outBuf) &&
+                    cached.generation == ingress.generation &&
+                    atomic_load(&gCacheGenerationFast) == ingress.generation &&
+                    atomic_load(&gProjectSessionIDFast) == curSessionID &&
+                    ((!cached.isDraftQuality && cached.frameIndex == frameIndex) ||
+                     (atomic_load(&gInteracting) && !atomic_load(&gUserWantsPlayingFast)))) {
+                    if (atomic_load(&gUserWantsPlayingFast) && !atomic_load(&gInteracting)) {
+                        atomic_fetch_add(&gPlayHits, 1);
+                        if (cached.fromPreRender) atomic_fetch_add(&gPlayPreHits, 1);
+                        if (cached.fromRestoredSnapshot) atomic_fetch_add(&gPlayRestoredHits, 1);
+                    }
                     atomic_fetch_add(&gStatCacheHits, 1);
                     atomic_store(&gConsecutivePreviewFrameErrors, 0);
                     if (orig_AVRequest_finishFrame) {
@@ -8319,9 +8348,6 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
     BOOL needFenceTransition = NO;
     BOOL scaleEpochUnchanged = NO;
     BOOL scaleMatchesForStore = NO;
-    BOOL candidatePlayAdapt = NO;
-    CFTimeInterval candidatePlayAdaptAt = 0.0;
-    float adaptivePlayScaleToRequest = 0.0f;
 
     os_unfair_lock_lock(&gLiveStateLock);
     if (!tag.isPreRender) {
@@ -8329,37 +8355,9 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
         if (gLiveRendersInFlightLocked < 0) gLiveRendersInFlightLocked = 0;
         atomic_store(&gActiveLiveRenders, gLiveRendersInFlightLocked);
         if (recordedLiveCost) {
-            CFTimeInterval now = CACurrentMediaTime();
             gRecentRenderRingMS[gRecentRenderRingIdx] = (double)renderCostMS;
-            gRecentRenderRingAt[gRecentRenderRingIdx] = now;
             gRecentRenderRingIdx = (gRecentRenderRingIdx + 1) % 6;
             if (gRecentRenderRingCount < 6) gRecentRenderRingCount++;
-            gLastLiveRenderCostMS = (double)renderCostMS;
-            // v20: 播中彻底消除 1.00 -> 0.62 -> 0.50 二次停顿！
-            // 仅当尚未降档（!gDraftModeActive）、最近 2.0s 内累计 >= 4 次真实 miss 渲染且均耗 >= 28ms，
-            // 且随后锁外复核播放头前向 1.5s 窗口 [curFrame..curFrame+45] 缓存覆盖率 < 55% 时，才允许一步切至 kAMPlayScaleLow (0.50f)！
-            if (gUserWantsPlaying && !atomic_load(&gInteracting) && !gDraftModeActive &&
-                gRecentRenderRingCount >= 4 && gOrigVideoComp != nil &&
-                !gPendingEnterDraft && !gPendingRestoreFull &&
-                (now - gLastPlayScaleAdaptAt >= 2.0)) {
-                CGSize rsz = gOrigVideoComp.renderSize;
-                CGFloat maxEdge = MAX(rsz.width, rsz.height);
-                if (maxEdge >= 900.0) {
-                    int recentMissCount = 0;
-                    double recentMissSum = 0.0;
-                    for (int i = 0; i < gRecentRenderRingCount; i++) {
-                        if (gRecentRenderRingAt[i] > 0.0 && (now - gRecentRenderRingAt[i]) <= 2.0) {
-                            recentMissCount++;
-                            recentMissSum += gRecentRenderRingMS[i];
-                        }
-                    }
-                    double windowAvg = (recentMissCount > 0) ? (recentMissSum / (double)recentMissCount) : 0.0;
-                    if (recentMissCount >= 4 && windowAvg >= 28.0) {
-                        candidatePlayAdapt = YES;
-                        candidatePlayAdaptAt = now;
-                    }
-                }
-            }
         }
     }
     if (tag.tracksOrigInstr) {
@@ -8367,9 +8365,8 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
         if (gInFlightOrigInstrRenders < 0) gInFlightOrigInstrRenders = 0;
     }
     scaleEpochUnchanged = (tag.scaleEpoch == gScaleEpoch) && !gDraftModeActive;
-    // 允许 1.0 高清帧入库，也允许播放自适应降清帧标记为 isDraftQuality=YES 入库（绝不覆盖已有高清帧）。
-    scaleMatchesForStore = (tag.scaleEpoch == gScaleEpoch) &&
-                           (!tag.isDraft ? !gDraftModeActive : (gDraftModeActive && gUserWantsPlaying));
+    // A dragging request finishing after play must not publish its scaled pixels.
+    scaleMatchesForStore = scaleEpochUnchanged && !tag.isDraft;
     if (gInFlightOrigInstrRenders == 0 && !gScaleTransitionBarrierActive && (gPendingEnterDraft || gPendingRestoreFull)) {
         needFenceTransition = YES;
     }
@@ -8388,7 +8385,7 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
     os_unfair_lock_unlock(&gLiveStateLock);
 
     // 在途未跨越倍率纪元且携带有效生成票据时，使用生产该帧合成器的专属 Metal 队列执行零 Pool 滞留同步快拷异步入库
-    if (finishedFrame && (scaleEpochUnchanged || scaleMatchesForStore) &&
+    if (finishedFrame && scaleMatchesForStore &&
         tag.sessionID == atomic_load(&gProjectSessionIDFast) &&
         tag.generation == atomic_load(&gCacheGenerationFast) &&
         (!tag.isPreRender || tag.preRenderToken == atomic_load(&gPreRenderCancelTokenFast)) &&
@@ -8409,27 +8406,6 @@ static void AMEditorPerfCleanupRequest(AVAsynchronousVideoCompositionRequest *re
             tag.metalQueue,
             tag.metalDevice,
             tag.metalMode);
-    }
-
-    if (candidatePlayAdapt) {
-        double fwdRatio = AMEditorPerfForwardCacheHitRatio(
-            tag.sessionID, tag.frameIndex, kAMPlayAdaptForwardWindowFrames);
-        if (fwdRatio < 0.55) {
-            os_unfair_lock_lock(&gLiveStateLock);
-            if (gUserWantsPlaying && !atomic_load(&gInteracting) && !gDraftModeActive &&
-                !gPendingEnterDraft && !gPendingRestoreFull &&
-                (candidatePlayAdaptAt - gLastPlayScaleAdaptAt >= 2.0)) {
-                gLastPlayScaleAdaptAt = candidatePlayAdaptAt;
-                adaptivePlayScaleToRequest = kAMPlayScaleLow;
-            }
-            os_unfair_lock_unlock(&gLiveStateLock);
-        }
-    }
-
-    if (adaptivePlayScaleToRequest > 0.1f) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            AMEditorPerfRequestScale(adaptivePlayScaleToRequest, YES);
-        });
     }
 
     if (needFenceTransition) {
@@ -8568,7 +8544,7 @@ static void hooked_AVRequest_finishError(id self, SEL _cmd, NSError *error) {
             // 仅对当前会话/代次播放期已证实的瞬时资源错误做有界（最多连续 2 帧）恢复，第 3 帧起原样透传。
             atomic_fetch_add(&gStatErrorRecovered, 1);
             if (!requiresPoolProbe && error.code != 0) {
-                AMCachedPreviewFrame *fallback = AMEditorPerfLookupFrameFiltered(tag.sessionID, tag.frameIndex, 4, YES);
+                AMCachedPreviewFrame *fallback = AMEditorPerfLookupFrameFiltered(tag.sessionID, tag.frameIndex, 0, NO);
                 if (fallback && fallback.generation == curGen && atomic_load(&gCacheGenerationFast) == curGen) {
                     CVPixelBufferRef outBuf = [rc newPixelBuffer];
                     if (outBuf) {
@@ -8988,6 +8964,6 @@ void AMEditorPerformanceInstall(void) {
             AMEditorPerfHandleDidBecomeActive();
         }];
 
-        NSLog(@"[AMProjExport] AMEditorPerformance v20 installed (Build 865)");
+        NSLog(@"[AMProjExport] AMEditorPerformance v21 installed (Build 865)");
     });
 }

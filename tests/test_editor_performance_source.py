@@ -72,8 +72,6 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfTraceEvent",
             "AMProjExport.perftrace.log",
             "AVPlayerItemFailedToPlayToEndTimeNotification",
-            "kAMPlayScaleMid",
-            "kAMPlayScaleLow",
         ):
             self.assertIn(token, PERF_SRC)
 
@@ -191,7 +189,6 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfFlushDeferredDurationLoads",
             "vm.defer_duration",
             "vm.flush_duration",
-            "shouldReapplyPlayScale",
             "gBgRebuildStatusWaitCount",
             "itemNotReadyTempZero",
             "AMParkedFrameSnapshot",
@@ -201,7 +198,6 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "AMEditorPerfReadSnapshotFromDiskMatchingFingerprint",
             "AMFC0002",
             "AMFCEND2",
-            "AMEditorPerformance v20 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
         # Ensure AVURLAsset safe-hook never touches AVAsset base class
@@ -290,13 +286,25 @@ class EditorPerformanceContractTests(unittest.TestCase):
         self.assertNotIn("aspectFiltered", PERF_SRC)
         self.assertNotIn("targetAspect", PERF_SRC)
 
-    def test_v20_play_adapt_disk_pool_restore_guard_and_observability_guards(self):
+    def test_v21_original_resolution_playback_and_forward_coverage(self):
         for token in (
+            "AMEditorPerformance v21 installed (Build 865)",
+            "AMEditorPerfPlayWindowFrames",
             "AMEditorPerfForwardCacheHitRatio",
+            "AMEditorPerfRequestRestoreFullResolution",
+        ):
+            self.assertIn(token, PERF_SRC)
+        for token in (
             "kAMPlayAdaptForwardWindowFrames",
-            "gActiveProjectEffectCount",
-            "gLastLiveRenderCostMS",
-            "gRecentRenderRingAt",
+            "kAMPlayScaleMid",
+            "kAMPlayScaleLow",
+            "shouldReapplyPlayScale",
+            "adaptivePlayScaleToRequest",
+        ):
+            self.assertNotIn(token, PERF_SRC)
+
+    def test_v20_disk_pool_restore_guard_and_observability_guards(self):
+        for token in (
             "gDiskRestoreInFlight",
             "AMEditorPerfBeginDiskRestoreInFlight",
             "AMEditorPerfEndDiskRestoreInFlight",
@@ -315,7 +323,6 @@ class EditorPerformanceContractTests(unittest.TestCase):
             "bindIdx=%lu",
             "kAMCacheBarMaxDrawLogsPerSession",
             "gSessionCacheBarDrawLogCount",
-            "AMEditorPerformance v20 installed (Build 865)",
         ):
             self.assertIn(token, PERF_SRC)
 
