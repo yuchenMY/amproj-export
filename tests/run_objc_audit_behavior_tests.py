@@ -3193,7 +3193,13 @@ static void test_v13_bg_rebuild_seek_cancel_retry_and_preempt(void) {
         dispatch_semaphore_signal(sem);
     });
     assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
-    drainMainRunLoop(0.32);
+    // A rejected retry completes asynchronously even though the rate is already zero.
+    CFTimeInterval abortDeadline = CACurrentMediaTime() + 1.0;
+    while (gUserWantsPlaying && CACurrentMediaTime() < abortDeadline) {
+        assert(player.rate < 0.01f);
+        drainMainRunLoop(0.01);
+    }
+    assert(!gBgRebuildAwaitingSeek);
     assert(player.seekTolCompCalls == retryCallsBefore1B + 1); // bounded to max 1 retry!
     assert(fabs(player.mockCurrentSec - 2.00) < 0.05);
     assert(player.rate < 0.01f);                               // NEVER resumed at wrong 2.00s!

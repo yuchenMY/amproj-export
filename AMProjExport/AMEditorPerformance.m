@@ -1269,6 +1269,7 @@ static BOOL AMEditorPerfTryCommitFrameEntry(AMCachedPreviewFrame *entry,
                                             uint64_t budget) {
     if (!entry || !entry.payload.length) return NO;
     BOOL committed = NO;
+    BOOL evictedOldFrames = NO;
     os_unfair_lock_lock(&gCacheLock);
     if (gFrameCache &&
         gProjectSessionID == sessionID &&
@@ -1283,6 +1284,7 @@ static BOOL AMEditorPerfTryCommitFrameEntry(AMCachedPreviewFrame *entry,
             os_unfair_lock_unlock(&gCacheLock);
             return NO;
         }
+        NSUInteger countBefore = gFrameCache.count;
         AMCachedPreviewFrame *old = gFrameCache[@(entry.frameIndex)];
         // 降清缓存绝不覆盖同帧已有的高清缓存；高清缓存可随时覆盖升级降清缓存。
         if (old && old.generation == gCacheGenerationLocked && !old.isDraftQuality && entry.isDraftQuality) {
@@ -1300,13 +1302,12 @@ static BOOL AMEditorPerfTryCommitFrameEntry(AMCachedPreviewFrame *entry,
         gCacheBytesUsed += (uint64_t)entry.payload.length;
         AMEditorPerfEvictLockedToBudget(budget);
         committed = (gFrameCache[@(entry.frameIndex)] == entry);
+        evictedOldFrames = gFrameCache.count < countBefore;
         if (fromPreRender && !committed) atomic_store(&gPreRenderCapacityToken, preRenderToken);
     }
     os_unfair_lock_unlock(&gCacheLock);
-    if (committed) {
-        if (fromPreRender) {
-            atomic_fetch_add(&gStatPreRenderStored, 1);
-        }
+    if (committed && fromPreRender) atomic_fetch_add(&gStatPreRenderStored, 1);
+    if (committed || evictedOldFrames) {
         atomic_fetch_add(&gStatCacheMutationSeq, 1);
         AMEditorPerfUpdateCacheBarOnMain();
     }
@@ -5816,6 +5817,14 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                     usleep(paceUS);
                 }
 
+                // Let the tail blit and its asynchronous encode settle on idle only.
+                // An interaction cancels this wait without holding a lock or the player.
+                for (int i = 0; i < 45 && atomic_load(&gPendingEncodes) > 0; i++) {
+                    if (atomic_load(&gPreRenderCancelTokenFast) != token ||
+                        atomic_load(&gUserWantsPlayingFast) || atomic_load(&gInteracting) ||
+                        !atomic_load(&gAppInForeground)) break;
+                    usleep(1000);
+                }
                 BOOL shouldRescheduleAfterLiveYield = NO;
                 os_unfair_lock_lock(&gLiveStateLock);
                 if (gActivePreRenderGen == generator) {
@@ -5846,9 +5855,9 @@ static void AMEditorPerfSchedulePreRenderAfterIdleInternal(double delaySec, BOOL
                 uint64_t storedDelta = atomic_load(&gStatPreRenderStored) - storedBefore;
                 int64_t kept = AMEditorPerfContiguousNativeCount(sessionID, curFrame, endFrame - curFrame);
                 AMEditorPerfTraceEvent(@"pre.done",
-                                       [NSString stringWithFormat:@"done=%lu stored=%llu why=%@ startF=%lld ready=%lld",
+                                       [NSString stringWithFormat:@"done=%lu stored=%llu why=%@ startF=%lld ready=%lld pending=%d",
                                         (unsigned long)doneCount, (unsigned long long)storedDelta, stopReason,
-                                        (long long)curFrame, (long long)kept]);
+                                        (long long)curFrame, (long long)kept, (int)atomic_load(&gPendingEncodes)]);
                 if (shouldRescheduleAfterLiveYield) {
                     AMEditorPerfSchedulePreRenderAfterIdleInternal(0.45, YES);
                 } else if ([stopReason isEqualToString:@"disk_restore"] &&
@@ -8832,6 +8841,7 @@ static void AMEditorPerfHandleMemoryWarning(void) {
         os_unfair_lock_unlock(&gCacheLock);
         if (before > after) {
             atomic_fetch_add(&gStatInvalidatedFrames, before - after);
+            atomic_fetch_add(&gStatCacheMutationSeq, 1);
             AMEditorPerfUpdateCacheBarOnMain();
         }
     }
